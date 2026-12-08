@@ -14,6 +14,8 @@
 
 macOS 的当前 `.pkg` 供本机测试。公开分发前需要 Developer ID 签名和公证。Android 构建会复用 `.local/android/debug.keystore`，保留该文件可让新 APK 覆盖更新原有的本地版本。
 
+macOS 安装完成时会清理当前登录用户的 PhoneMic 旧版应用登记，并登记新的 `PhoneMic.app`。
+
 桌面程序的 `--version` 显示发布版本。`scan`、`connect`、`status` 和 `test-output` 分别用于扫描、连接、检查虚拟输入和发送本地测试音。
 
 在已安装对应平台构建依赖的环境中，可以运行桌面端测试。

@@ -5,22 +5,34 @@ volume="${3%/}"
 applications="$volume/Applications"
 old="$applications/PhoneMic Preview.app"
 new="$applications/PhoneMic.app"
-
-# macOS 27 and later can migrate the old bundle during installation.
-if [ ! -d "$old" ] || [ -L "$old" ] || [ ! -d "$new" ] || [ -L "$new" ]; then
-    exit 0
-fi
+identifier=cn.local.phonemic.desktop
 
 bundle_id() {
     /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null
 }
 
-if [ "$(bundle_id "$old")" != cn.local.phonemic.desktop ] ||
-   [ "$(bundle_id "$new")" != cn.local.phonemic.desktop ]; then
+if [ ! -d "$new" ] || [ -L "$new" ] || [ "$(bundle_id "$new")" != "$identifier" ]; then
     exit 0
 fi
 
-backups="$volume/Library/Application Support/PhoneMic/Previous Versions"
-/bin/mkdir -p "$backups"
-backup="$(/usr/bin/mktemp -d "$backups/PhoneMic.XXXXXXXX")"
-/bin/mv "$old" "$backup/"
+# macOS 27 and later can migrate the old bundle during installation.
+if [ -d "$old" ] && [ ! -L "$old" ] && [ "$(bundle_id "$old")" = "$identifier" ]; then
+    backups="$volume/Library/Application Support/PhoneMic/Previous Versions"
+    /bin/mkdir -p "$backups"
+    backup="$(/usr/bin/mktemp -d "$backups/PhoneMic.XXXXXXXX")"
+    /bin/mv "$old" "$backup/"
+fi
+
+# An offline target volume has no active Launch Services session.
+[ -z "$volume" ] || exit 0
+console_uid="$(/usr/bin/stat -f '%u' /dev/console)"
+case "$console_uid" in
+    ''|0|*[!0-9]*) exit 0 ;;
+esac
+
+script_dir="$(/usr/bin/dirname "$0")"
+if ! /bin/launchctl asuser "$console_uid" \
+    /usr/bin/sudo -n -H -u "#$console_uid" -- /bin/sh -s -- "$new" "$identifier" \
+    < "$script_dir/refresh-app-registration.sh"; then
+    printf '%s\n' 'PhoneMic could not refresh the app list for the current user.' >&2
+fi

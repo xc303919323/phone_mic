@@ -10,6 +10,7 @@ fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.build/rust}"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' packaging/macos/Info.plist)"
+build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' packaging/macos/Info.plist)"
 package="PhoneMic-v${version%.0}-macOS.pkg"
 build_dir="${PHONEMIC_MAC_WORK_DIR:-$PWD/.build/phonemic-installer}"
 mkdir -p "$build_dir" dist
@@ -58,6 +59,6 @@ path.write_bytes(plistlib.dumps(components))
 PY
 pkgbuild --root "$root" --component-plist "$work/components.plist" \
     --scripts packaging/macos/scripts \
-    --identifier cn.local.phonemic.install --version "$version" --install-location / \
+    --identifier cn.local.phonemic.install --version "$version.$build" --install-location / \
     "$work/$package"
 mv "$work/$package" "dist/$package"
