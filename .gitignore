@@ -1,0 +1,27 @@
+# 源码构建与本机测试
+/.toolchain/
+/.build/
+/archive/
+/dist/
+/target/
+/desktop/target/
+__pycache__/
+*.py[cod]
+
+# 系统与 Xcode 本地设置
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# 签名资料与安装包
+/.local/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.mobileprovision
+*.apk
+*.aab
+*.ipa
+*.pkg
+*.dmg

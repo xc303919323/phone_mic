@@ -1,0 +1,184 @@
+use std::{env, fs, path::PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Chinese,
+    English,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Preference {
+    #[default]
+    System,
+    Chinese,
+    English,
+}
+
+impl Preference {
+    pub fn load() -> Self {
+        match path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("zh-Hans") => Self::Chinese,
+            Some("en") => Self::English,
+            _ => Self::System,
+        }
+    }
+
+    pub fn save(self) {
+        let Some(path) = path() else { return };
+        let Some(directory) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(directory).is_ok() {
+            let token = match self {
+                Self::System => "system",
+                Self::Chinese => "zh-Hans",
+                Self::English => "en",
+            };
+            let _ = fs::write(path, token);
+        }
+    }
+
+    pub fn language(self) -> Language {
+        match self {
+            Self::Chinese => Language::Chinese,
+            Self::English => Language::English,
+            Self::System => {
+                let locale = sys_locale::get_locale().unwrap_or_default();
+                match locale.split(['-', '_']).next() {
+                    Some("zh") => Language::Chinese,
+                    _ => Language::English,
+                }
+            }
+        }
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let root = PathBuf::from(env::var_os("HOME")?).join("Library/Application Support");
+    #[cfg(target_os = "windows")]
+    let root = PathBuf::from(env::var_os("APPDATA")?);
+    #[cfg(target_os = "linux")]
+    let root = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| PathBuf::from(value).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(root.join("PhoneMic/language"))
+}
+
+impl Language {
+    pub fn text<'a>(self, chinese: &'a str) -> &'a str {
+        if self == Self::Chinese {
+            return chinese;
+        }
+        match chinese {
+            "跟随系统" => "System language",
+            "手机麦克风与摄像头" => "Phone microphone and camera",
+            "在手机上打开 PhoneMic，点击「开始广播」。" => "Open PhoneMic on your phone and tap Start broadcasting.",
+            "没有发现正在广播的手机。" => "No phones are broadcasting nearby.",
+            "输入手机上显示的六位配对码。" => "Enter the six-digit code shown on your phone.",
+            "手机正在发送声音。" => "Receiving audio from your phone.",
+            "麦克风已暂停，连接保持。" => "Microphone paused. Phone is still connected.",
+            "连接已结束。" => "Phone disconnected.",
+            "手机未切换镜头。请查看手机端的摄像头状态。" => "Could not switch cameras. Check PhoneMic on your phone.",
+            "正在收音" => "Mic live",
+            "已暂停" => "Paused",
+            "连接中" => "Connecting",
+            "未连接" => "Disconnected",
+            "断开连接" => "Disconnect",
+            "取消连接" => "Cancel",
+            "正在断开…" => "Disconnecting…",
+            "暂停麦克风" => "Pause mic",
+            "恢复麦克风" => "Resume mic",
+            "连接手机" => "Connect phone",
+            "附近设备" => "Nearby devices",
+            "搜索手机" => "Find phones",
+            "六位配对码" => "Six-digit pairing code",
+            "输入手机上的数字" => "Enter the code on your phone",
+            "麦克风电平" => "Microphone levels",
+            "手机输入" => "Phone input",
+            "电脑输出" => "Computer output",
+            "输出增益" => "Output gain",
+            "连接详情" => "Connection details",
+            "摄像头信号源" => "Camera source",
+            "Wi‑Fi 可用" => "Wi-Fi available",
+            "Wi‑Fi 未连通" => "Wi-Fi unavailable",
+            "蓝牙可用" => "Bluetooth available",
+            "蓝牙带宽不足" => "Bluetooth bandwidth too low",
+            "自动" => "Auto",
+            "蓝牙" => "Bluetooth",
+            "正在检测…" => "Checking…",
+            "刷新信号源" => "Refresh sources",
+            "当前 Wi‑Fi 已通过验证。" => "The local Wi-Fi connection is ready.",
+            "将手机和电脑连接到同一个 Wi‑Fi 后刷新。" => "Connect both devices to the same Wi-Fi network, then refresh.",
+            "若同一 Wi‑Fi 仍未连通，可让电脑连接手机热点。" => "If devices cannot reach each other, connect the computer to the phone’s hotspot.",
+            "重新检测音频设备" => "Recheck audio devices",
+            "测试虚拟输入" => "Test virtual input",
+            "复制诊断" => "Copy diagnostics",
+            "未知" => "Unknown",
+            "等待画面" => "Waiting for video",
+            "请选择手机" => "Select a phone",
+            "摄像头" => "Camera",
+            "正在切换镜头…" => "Switching cameras…",
+            "正在接收画面…" => "Waiting for video…",
+            "请在手机端开启摄像头" => "Turn on the camera on your phone",
+            "前置" => "Front",
+            "后置" => "Rear",
+            "蓝牙预览 · 720p 走 Wi‑Fi" => "Bluetooth preview · Wi-Fi for 720p",
+            "正在搜索附近的 PhoneMic 手机…" => "Finding nearby phones running PhoneMic…",
+            "正在连接…" => "Connecting…",
+            "正在发送 3 秒测试音。请观察电脑输出电平。" => "Playing a three-second test tone. Watch the computer output level.",
+            "无信号" => "No signal",
+            "PhoneMic 虚拟输入已就绪" => "PhoneMic virtual input is ready",
+            "PhoneMic 输入将在连接时创建" => "PhoneMic input will appear when a phone connects",
+            "未找到 PhoneMic 输入。请运行当前平台的 PhoneMic 安装包。" => "PhoneMic input was not found. Run the PhoneMic installer for this computer.",
+            "PhoneMic 驱动已安装。请重启 Mac 以加载音频设备。" => "The PhoneMic driver is installed. Restart your Mac to load the input.",
+            "找不到 PhoneMic 虚拟音频设备。请安装包含系统音频驱动的本机安装包。" => "PhoneMic virtual audio is missing. Run the installer that includes the audio driver.",
+            "正在建立蓝牙连接并读取手机服务…" => "Connecting over Bluetooth…",
+            "蓝牙连接超时" => "Bluetooth connection timed out",
+            "PhoneMic 输出设备已中断" => "PhoneMic output disconnected",
+            "PhoneMic 输出未收到测试信号。请重新检测驱动并检查系统输入。" => "PhoneMic received no test signal. Recheck the driver and system input.",
+            "手机麦克风" => "Phone microphone",
+            "无法访问系统蓝牙" => "Cannot access Bluetooth",
+            "找不到蓝牙适配器" => "No Bluetooth adapter found",
+            "蓝牙链路已建立，正在发现手机的音频服务…" => "Bluetooth connected. Finding the phone’s audio service…",
+            "查询手机的 BLE 服务超时" => "The phone’s Bluetooth service did not respond",
+            "手机缺少音频通道" => "The phone’s audio channel is missing",
+            "手机缺少控制通道" => "The phone’s control channel is missing",
+            "正在订阅加密音频。如果出现系统配对提示，请确认。" => "Opening the encrypted audio channel. Approve the system pairing prompt if it appears.",
+            "等待系统蓝牙配对超时" => "System Bluetooth pairing timed out",
+            "正在向手机验证配对码…" => "Verifying the pairing code…",
+            "等待手机确认配对码超时" => "The phone did not confirm the pairing code",
+            "手机拒绝了配对码。请核对六位数字和两端的版本。" => "The phone rejected the pairing code. Check the six digits and both app versions.",
+            "配对码已通过，正在测量蓝牙音频包大小…" => "Pairing code accepted. Measuring Bluetooth packet size…",
+            "蓝牙通道在测量音频包时关闭" => "Bluetooth disconnected during the packet test",
+            "未收到手机的音频包大小测试" => "The phone’s packet test did not arrive",
+            "正在实测蓝牙速度，选择合适的语音采样率…" => "Measuring Bluetooth bandwidth for microphone audio…",
+            "等待手机开始测速超时" => "The phone did not start the Bluetooth test in time",
+            "等待手机开启麦克风超时" => "The phone did not start the microphone in time",
+            "手机无法开启麦克风。请查看手机状态。" => "The phone could not start the microphone. Check PhoneMic on your phone.",
+            "手机麦克风已开启，正在等待第一批音频…" => "The phone microphone is on. Waiting for audio…",
+            "手机未完成麦克风操作。请查看手机端状态。" => "The phone could not change the microphone state. Check PhoneMic on your phone.",
+            "手机未切换摄像头通路。" => "The phone could not switch camera sources.",
+            "手机未切换镜头。" => "The phone could not switch cameras.",
+            "PhoneMic 音频输出中断。请点击重新检测音频设备。" => "PhoneMic audio output stopped. Recheck the audio devices.",
+            "8 秒未收到手机信号。请检查手机端连接状态。" => "No signal for eight seconds. Check the connection on your phone.",
+            "蓝牙音频通道已关闭" => "The Bluetooth audio channel closed",
+            "已收到手机音频。在会议软件中选择 PhoneMic 输入。" => "Receiving phone audio. Select PhoneMic in your meeting app.",
+            "蓝牙测速收到的测试包太少。请让手机保持在电脑附近再试。" => "Bluetooth is too weak. Move the phone closer and reconnect.",
+            other => other,
+        }
+    }
+
+    pub fn message(self, value: &str) -> String {
+        value
+            .split(": ")
+            .map(|part| self.text(part))
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+}

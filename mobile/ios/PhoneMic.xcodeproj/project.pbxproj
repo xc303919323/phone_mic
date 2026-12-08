@@ -1,0 +1,107 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        F00000000000000000000001 = {
+            isa = PBXProject;
+            buildConfigurationList = F00000000000000000000002;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = "zh-Hans";
+            knownRegions = ("zh-Hans", en, Base);
+            mainGroup = F00000000000000000000003;
+            productRefGroup = F00000000000000000000004;
+            targets = (F00000000000000000000005);
+        };
+        F00000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (F00000000000000000000006, F00000000000000000000007);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        F00000000000000000000003 = {
+            isa = PBXGroup;
+            children = (F00000000000000000000008, F00000000000000000000009, F00000000000000000000015, F0000000000000000000000A, F00000000000000000000017, F00000000000000000000012, F00000000000000000000004);
+            sourceTree = "<group>";
+        };
+        F00000000000000000000004 = {
+            isa = PBXGroup;
+            children = (F0000000000000000000000B);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        F00000000000000000000005 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = F0000000000000000000000C;
+            buildPhases = (F0000000000000000000000D, F00000000000000000000013);
+            buildRules = ();
+            dependencies = ();
+            name = PhoneMic;
+            productName = PhoneMic;
+            productReference = F0000000000000000000000B;
+            productType = "com.apple.product-type.application";
+        };
+        F00000000000000000000006 = { isa = XCBuildConfiguration; buildSettings = {}; name = Debug; };
+        F00000000000000000000007 = { isa = XCBuildConfiguration; buildSettings = {}; name = Release; };
+        F00000000000000000000008 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMicApp.swift; sourceTree = "<group>"; };
+        F00000000000000000000009 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleCodec.swift; sourceTree = "<group>"; };
+        F0000000000000000000000A = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        F0000000000000000000000B = { isa = PBXFileReference; explicitFileType = wrapper.application; path = PhoneMic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        F0000000000000000000000C = {
+            isa = XCConfigurationList;
+            buildConfigurations = (F0000000000000000000000E, F0000000000000000000000F);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        F0000000000000000000000D = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (F00000000000000000000010, F00000000000000000000011, F00000000000000000000016);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        F0000000000000000000000E = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                INFOPLIST_FILE = Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                PRODUCT_BUNDLE_IDENTIFIER = cn.local.phonemic.ios;
+                PRODUCT_NAME = PhoneMic;
+                SDKROOT = iphoneos;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Debug;
+        };
+        F0000000000000000000000F = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                INFOPLIST_FILE = Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                PRODUCT_BUNDLE_IDENTIFIER = cn.local.phonemic.ios;
+                PRODUCT_NAME = PhoneMic;
+                SDKROOT = iphoneos;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Release;
+        };
+        F00000000000000000000010 = { isa = PBXBuildFile; fileRef = F00000000000000000000008; };
+        F00000000000000000000011 = { isa = PBXBuildFile; fileRef = F00000000000000000000009; };
+        F00000000000000000000012 = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+        F00000000000000000000013 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (F00000000000000000000014, F0000000000000000000001A); runOnlyForDeploymentPostprocessing = 0; };
+        F00000000000000000000014 = { isa = PBXBuildFile; fileRef = F00000000000000000000012; };
+        F00000000000000000000015 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneCamera.swift; sourceTree = "<group>"; };
+        F00000000000000000000016 = { isa = PBXBuildFile; fileRef = F00000000000000000000015; };
+        F00000000000000000000017 = { isa = PBXVariantGroup; children = (F00000000000000000000018, F00000000000000000000019); name = Localizable.strings; sourceTree = "<group>"; };
+        F00000000000000000000018 = { isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+        F00000000000000000000019 = { isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+        F0000000000000000000001A = { isa = PBXBuildFile; fileRef = F00000000000000000000017; };
+    };
+    rootObject = F00000000000000000000001;
+}

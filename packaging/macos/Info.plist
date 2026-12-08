@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>PhoneMic</string>
+    <key>CFBundleIdentifier</key><string>cn.local.phonemic.desktop</string>
+    <key>CFBundleName</key><string>PhoneMic Preview</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>PhoneMic.icns</string>
+    <key>CFBundleShortVersionString</key><string>2.0.0</string>
+    <key>CFBundleVersion</key><string>10</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>扫描并连接你的手机，以蓝牙接收麦克风音频。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>与已配对的手机在局域网内传输摄像头画面。</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
