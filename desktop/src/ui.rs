@@ -1,11 +1,11 @@
 use super::{
-    ble, camera, gain, lang, recording, sink, Capture, Command, ConnectionTarget, Feedback, Levels,
-    Peaks,
+    ble, camera, gain, lang, recording, sink, tray, Capture, Command, ConnectionTarget, Feedback,
+    Levels, Peaks,
 };
 use anyhow::Result;
 use btleplug::api::Peripheral as _;
 use btleplug::platform::{Adapter, Peripheral};
-use eframe::egui::{self, Color32, FontId, RichText, Stroke};
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, ViewportCommand};
 use futures::FutureExt;
 use std::{
     sync::{mpsc, Arc},
@@ -23,6 +23,7 @@ enum OutputTest {
 }
 
 enum Notice {
+    Tray(tray::Action),
     PhoneFound(String, Peripheral),
     ScanFinished(Result<()>),
     Connection(Feedback),
@@ -38,6 +39,9 @@ struct Scan {
 
 struct PhoneMic {
     icon: egui::TextureHandle,
+    tray: Option<tray::Tray>,
+    wayland: bool,
+    quitting: bool,
     language_preference: lang::Preference,
     language: lang::Language,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -102,9 +106,34 @@ pub fn run() -> Result<()> {
                 egui::TextureOptions::LINEAR,
             );
             let (sender, messages) = mpsc::channel();
+            let tray_sender = sender.clone();
+            let repaint = context.egui_ctx.clone();
+            let tray = match tray::Tray::new(&icon, move |action| {
+                let _ = tray_sender.send(Notice::Tray(action));
+                repaint.request_repaint();
+            }) {
+                Ok(tray) => Some(tray),
+                Err(error) => {
+                    eprintln!("PhoneMic tray: {error:#}");
+                    None
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let wayland =
+                raw_window_handle::HasWindowHandle::window_handle(context).is_ok_and(|handle| {
+                    matches!(
+                        handle.as_raw(),
+                        raw_window_handle::RawWindowHandle::Wayland(_)
+                    )
+                });
+            #[cfg(not(target_os = "linux"))]
+            let wayland = false;
             let language_preference = lang::Preference::load();
             Ok(Box::new(PhoneMic {
                 icon: texture,
+                tray,
+                wayland,
+                quitting: false,
                 language_preference,
                 language: language_preference.language(),
                 runtime,
@@ -210,9 +239,13 @@ fn configure(context: &egui::Context) {
 }
 
 impl eframe::App for PhoneMic {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.begin_quit();
+        }
         while let Ok(notice) = self.messages.try_recv() {
             match notice {
+                Notice::Tray(action) => self.tray_action(context, action),
                 Notice::PhoneFound(name, phone) => {
                     self.phones.push((name, phone));
                     if !self.busy && self.phones.len() == 1 {
@@ -287,7 +320,7 @@ impl eframe::App for PhoneMic {
                     self.refreshing = None;
                     self.status =
                         result.map_or_else(|e| format!("{e:#}"), |_| "连接已结束。".into());
-                    if refresh && self.scan.is_none() {
+                    if refresh && self.scan.is_none() && !self.quitting {
                         self.scan(context);
                     }
                 }
@@ -324,6 +357,37 @@ impl eframe::App for PhoneMic {
             context.request_repaint_after(Duration::from_millis(100));
         }
 
+        self.update_tray();
+        let close_requested = context.input(|input| input.viewport().close_requested());
+        if self.quitting && !self.busy && self.recording_tasks.iter().all(Option::is_none) {
+            if !close_requested {
+                context.send_viewport_cmd(ViewportCommand::Close);
+            }
+        } else if close_requested {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            if !self.quitting {
+                if cfg!(target_os = "linux") || self.tray.is_none() {
+                    context.send_viewport_cmd(ViewportCommand::Minimized(true));
+                } else {
+                    context.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.begin_quit();
+        for task in self.recording_tasks.iter_mut().filter_map(Option::take) {
+            let _ = task.join();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.quitting {
+            ui.centered_and_justified(|ui| ui.label(self.language.text("正在退出…")));
+            return;
+        }
+        let context = ui.ctx().clone();
         let video = self.camera.status();
         if self.capture.is_some() {
             if let Some((target, requested)) = self.pending_lens {
@@ -334,7 +398,7 @@ impl eframe::App for PhoneMic {
                     self.camera_note = Some("手机未切换镜头。请查看手机端的摄像头状态。");
                 }
             }
-            self.update_preview(context, video);
+            self.update_preview(&context, video);
             context.request_repaint_after(Duration::from_millis(if video.lens.is_some() {
                 32
             } else {
@@ -343,8 +407,8 @@ impl eframe::App for PhoneMic {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(context.style().visuals.panel_fill))
-            .show(context, |ui| {
+            .frame(egui::Frame::new().fill(ui.visuals().panel_fill))
+            .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -376,7 +440,7 @@ impl eframe::App for PhoneMic {
                                                 egui::Layout::top_down(egui::Align::Min),
                                                 |ui| {
                                                     ui.set_width(left);
-                                                    self.media_card(ui, context, video);
+                                                    self.media_card(ui, &context, video);
                                                 },
                                             );
                                             let right = width - left - 14.0;
@@ -390,7 +454,7 @@ impl eframe::App for PhoneMic {
                                             );
                                         });
                                     } else {
-                                        self.media_card(ui, context, video);
+                                        self.media_card(ui, &context, video);
                                         ui.add_space(7.0);
                                         self.audio_card(ui);
                                     }
@@ -399,7 +463,7 @@ impl eframe::App for PhoneMic {
                                         self.recording_result(ui);
                                         ui.add_space(7.0);
                                     }
-                                    self.details_card(ui, context, video);
+                                    self.details_card(ui, &context, video);
                                     ui.add_space(24.0);
                                 },
                             );
@@ -410,6 +474,93 @@ impl eframe::App for PhoneMic {
 }
 
 impl PhoneMic {
+    fn tray_action(&mut self, context: &egui::Context, action: tray::Action) {
+        if self.quitting {
+            return;
+        }
+        match action {
+            tray::Action::Open if self.wayland => {
+                context.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            tray::Action::Open => {
+                context.send_viewport_cmd(ViewportCommand::Visible(true));
+                context.send_viewport_cmd(ViewportCommand::Minimized(false));
+                context.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            tray::Action::ToggleCapture => self.toggle_capture(),
+            tray::Action::ToggleMonitor => self.toggle_monitor(),
+            tray::Action::Disconnect => self.disconnect(),
+            tray::Action::Quit => self.begin_quit(),
+        }
+    }
+
+    fn update_tray(&mut self) {
+        let state = tray::State {
+            language: self.language,
+            capture: self.capture,
+            monitoring: self.monitoring,
+            can_change_capture: self.can_toggle_capture(),
+            can_change_monitor: self.can_toggle_monitor(),
+            can_disconnect: self.stop.is_some(),
+            quitting: self.quitting,
+        };
+        if let Some(tray) = &mut self.tray {
+            tray.update(state);
+        }
+    }
+
+    fn begin_quit(&mut self) {
+        if !self.quitting {
+            self.quitting = true;
+            self.stop_scan();
+            self.preparation = None;
+            self.disconnect();
+            self.camera.recordings.stop_all();
+        }
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            self.status = "正在断开…".into();
+        }
+    }
+
+    fn can_toggle_capture(&self) -> bool {
+        self.stop.is_some() && self.capture.is_some() && !self.changing_capture
+    }
+
+    fn toggle_capture(&mut self) {
+        if !self.can_toggle_capture() {
+            return;
+        }
+        if let (Some(commands), Some(capture)) = (&self.commands, self.capture) {
+            let target = match capture {
+                Capture::Live => Capture::Paused,
+                Capture::Paused => Capture::Live,
+            };
+            self.changing_capture = commands.try_send(Command::Capture(target)).is_ok();
+        }
+    }
+
+    fn can_toggle_monitor(&self) -> bool {
+        self.stop.is_some() && self.capture == Some(Capture::Live) && !self.changing_monitor
+    }
+
+    fn toggle_monitor(&mut self) {
+        if !self.can_toggle_monitor() {
+            return;
+        }
+        if let Some(commands) = &self.commands {
+            self.changing_monitor = commands
+                .try_send(Command::Monitor(!self.monitoring))
+                .is_ok();
+            self.monitor_error = None;
+        }
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
         let colors = palette(ui);
@@ -536,40 +687,20 @@ impl PhoneMic {
                 language.text("取消连接")
             };
             if action(ui, label, ButtonStyle::Secondary, this.stop.is_some()).clicked() {
-                if let Some(stop) = this.stop.take() {
-                    let _ = stop.send(());
-                }
-                this.status = "正在断开…".into();
+                this.disconnect();
             }
         };
         if reverse {
             disconnect(self, ui);
         }
         if let Some(capture) = self.capture {
-            let (label, target, style) = if capture == Capture::Live {
-                (
-                    language.text("暂停麦克风"),
-                    Capture::Paused,
-                    ButtonStyle::Soft,
-                )
+            let (label, style) = if capture == Capture::Live {
+                (language.text("暂停麦克风"), ButtonStyle::Soft)
             } else {
-                (
-                    language.text("恢复麦克风"),
-                    Capture::Live,
-                    ButtonStyle::Primary,
-                )
+                (language.text("恢复麦克风"), ButtonStyle::Primary)
             };
-            if action(
-                ui,
-                label,
-                style,
-                !self.changing_capture && self.stop.is_some(),
-            )
-            .clicked()
-            {
-                if let Some(commands) = &self.commands {
-                    self.changing_capture = commands.try_send(Command::Capture(target)).is_ok();
-                }
+            if action(ui, label, style, self.can_toggle_capture()).clicked() {
+                self.toggle_capture();
             }
         }
         if !reverse {
@@ -615,10 +746,10 @@ impl PhoneMic {
             });
             ui.add_space(4.0);
             ui.label(RichText::new(language.text("六位配对码")).strong());
-            let mut layout_code = |ui: &egui::Ui, value: &str, _: f32| {
+            let mut layout_code = |ui: &egui::Ui, value: &dyn egui::TextBuffer, _: f32| {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(
-                    &"•".repeat(value.chars().count()),
+                    &"•".repeat(value.as_str().chars().count()),
                     0.0,
                     egui::TextFormat {
                         font_id: FontId::proportional(22.0),
@@ -627,7 +758,7 @@ impl PhoneMic {
                         ..Default::default()
                     },
                 );
-                ui.fonts(|fonts| fonts.layout_job(job))
+                ui.fonts_mut(|fonts| fonts.layout_job(job))
             };
             let input = egui::TextEdit::singleline(&mut self.code)
                 .id_salt("pairing_code")
@@ -746,21 +877,11 @@ impl PhoneMic {
                     } else {
                         ("输出调试", ButtonStyle::Secondary)
                     };
-                    if action(
-                        ui,
-                        language.text(label),
-                        style,
-                        live && !self.changing_monitor,
-                    )
-                    .on_hover_text(language.text("在电脑扬声器或耳机中监听手机麦克风"))
-                    .clicked()
+                    if action(ui, language.text(label), style, self.can_toggle_monitor())
+                        .on_hover_text(language.text("在电脑扬声器或耳机中监听手机麦克风"))
+                        .clicked()
                     {
-                        if let Some(commands) = &self.commands {
-                            self.changing_monitor = commands
-                                .try_send(Command::Monitor(!self.monitoring))
-                                .is_ok();
-                            self.monitor_error = None;
-                        }
+                        self.toggle_monitor();
                     }
                 });
                 if let Some(message) = self.monitor_error {
@@ -832,13 +953,16 @@ impl PhoneMic {
                     }
                     if self.levels.source_rate > 0 {
                         let status = if language == lang::Language::Chinese {
-                            format!("蓝牙麦克风 · {} Hz 采样 · 实收 {} 样本/秒 · 丢包 {}",
+                            format!("蓝牙麦克风 · 发送采样率 {} Hz · 实收 {} 样本/秒 · 丢包 {}",
                                 self.levels.source_rate, self.levels.samples_per_second, self.levels.dropped)
                         } else {
-                            format!("Bluetooth mic · {} Hz sampling · {} samples/s received · {} dropped",
+                            format!("Bluetooth mic · {} Hz send rate · {} samples/s received · {} dropped",
                                 self.levels.source_rate, self.levels.samples_per_second, self.levels.dropped)
                         };
                         ui.label(RichText::new(status).color(colors.muted));
+                        if self.capture == Some(Capture::Live) && self.levels.samples_per_second == 0 {
+                            ui.label(RichText::new(language.text("暂未收到手机音频包")).color(colors.amber_text));
+                        }
                     }
                     if let Some(test) = self.test_result_text() { ui.label(test); }
                     ui.horizontal_wrapped(|ui| {

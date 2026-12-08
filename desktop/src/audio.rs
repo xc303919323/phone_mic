@@ -1,8 +1,8 @@
 use crate::codec::{self, Packet, PCM_RATE};
-use tokio::time::{Duration, Instant};
+use std::time::Duration;
 
-const PROBE_PACKETS: u8 = 8;
-const INITIAL_RATE_WITHOUT_PROBE: u16 = 6000;
+const INITIAL_INCREASE_DELAY: Duration = Duration::from_secs(2);
+const RECOVERY_INCREASE_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -10,6 +10,8 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub const INITIAL: Self = Self { rate: 6000 };
+
     pub fn command(self) -> String {
         format!("FMT:{}:0:0", self.rate)
     }
@@ -17,8 +19,9 @@ impl Settings {
 
 pub struct Link {
     maximum: usize,
-    bytes_per_second: f64,
     last_window: Option<DeliveryWindow>,
+    stable_for: Duration,
+    recovering_bandwidth: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -36,21 +39,13 @@ impl DeliveryWindow {
 }
 
 impl Link {
-    pub fn new(maximum: usize, bytes_per_second: f64) -> Self {
+    pub fn new(maximum: usize) -> Self {
         Self {
             maximum,
-            bytes_per_second,
             last_window: None,
+            stable_for: Duration::ZERO,
+            recovering_bandwidth: false,
         }
-    }
-
-    pub fn preferred(&self) -> Settings {
-        let rate = if self.bytes_per_second > 0.0 {
-            codec::rate_for_budget(0.82 * self.bytes_per_second, self.maximum)
-        } else {
-            INITIAL_RATE_WITHOUT_PROBE
-        };
-        Settings { rate }
     }
 
     pub fn record_delivery(
@@ -66,80 +61,65 @@ impl Link {
             duration,
             dropped,
         };
-        let previous = self.last_window.replace(window)?;
-        if previous.rate != rate || !previous.has_shortfall() || !window.has_shortfall() {
+        let previous = self
+            .last_window
+            .replace(window)
+            .filter(|old| old.rate == rate);
+        if samples == 0 {
+            self.recovering_bandwidth = true;
+            self.stable_for = Duration::ZERO;
             return None;
         }
-        let total_samples = previous.samples + samples;
-        let seconds = (previous.duration + duration).as_secs_f64();
-        let expected = f64::from(rate) * seconds;
-        // A packet crossing the window boundary can look like missing audio.
-        // When sequence numbers are contiguous, allow for that full packet.
-        let packet_slack = if previous.dropped + dropped == 0 {
-            codec::frames_per_packet(rate, self.maximum) as f64
-        } else {
-            0.0
-        };
-        if total_samples == 0 || expected - total_samples as f64 <= expected * 0.01 + packet_slack {
+        if previous.is_none() {
+            self.stable_for = Duration::ZERO;
+        }
+        let packet_frames = codec::frames_per_packet(rate, self.maximum) as f64;
+        if let Some(old) = previous.filter(|old| old.has_shortfall() && window.has_shortfall()) {
+            let seconds = (old.duration + duration).as_secs_f64();
+            let expected = f64::from(rate) * seconds;
+            let received = (old.samples + samples) as f64;
+            // A packet crossing the measurement boundary can explain one packet's deficit.
+            let slack = if old.dropped + dropped == 0 {
+                packet_frames
+            } else {
+                0.0
+            };
+            if received < expected * 0.99 - slack {
+                self.recovering_bandwidth = true;
+                self.reset_delivery();
+                let next = ((received / seconds).round() as u16).max(codec::MIN_RATE);
+                return (next < rate).then_some(Settings { rate: next });
+            }
+        }
+        if dropped > 0
+            || (samples as f64 + packet_frames) < f64::from(rate) * duration.as_secs_f64() * 0.99
+        {
+            self.stable_for = Duration::ZERO;
             return None;
         }
-        let average = total_samples as f64 / seconds;
-        let next_rate = (average.round() as u16).clamp(codec::MIN_RATE, rate);
-        self.bytes_per_second =
-            codec::bytes_per_second(rate, self.maximum) * average / f64::from(rate);
-        Some(Settings { rate: next_rate })
-    }
-
-    pub fn record_probe(&mut self, bytes_per_second: f64, current_rate: u16) -> Settings {
-        self.bytes_per_second = if self.bytes_per_second == 0.0 {
-            bytes_per_second
+        self.stable_for += duration;
+        let (wait, step) = if self.recovering_bandwidth {
+            (RECOVERY_INCREASE_DELAY, rate / 8)
         } else {
-            0.4 * self.bytes_per_second + 0.6 * bytes_per_second
+            (INITIAL_INCREASE_DELAY, rate / 2)
         };
-        let candidate = self.preferred().rate;
-        // Only sustained spare bandwidth raises the rate. Live measurements
-        // handle reductions, since the probe competes for what audio leaves free.
-        let rate = if candidate.saturating_sub(current_rate) > current_rate / 100 {
-            candidate
-        } else {
-            current_rate
-        };
-        Settings { rate }
+        if self.stable_for < wait || rate >= codec::MAX_RATE {
+            return None;
+        }
+        let old = previous.filter(|old| old.dropped == 0)?;
+        let expected = f64::from(rate) * (old.duration + duration).as_secs_f64();
+        if ((old.samples + samples) as f64) < expected * 0.99 {
+            return None;
+        }
+        self.reset_delivery();
+        Some(Settings {
+            rate: rate.saturating_add(step.max(1)).min(codec::MAX_RATE),
+        })
     }
 
     pub fn reset_delivery(&mut self) {
         self.last_window = None;
-    }
-}
-
-pub struct BandwidthProbe {
-    deadline: Instant,
-    first: Option<(Instant, u64)>,
-    packets: u8,
-}
-
-impl BandwidthProbe {
-    pub fn new(now: Instant) -> Self {
-        Self {
-            deadline: now + Duration::from_secs(3),
-            first: None,
-            packets: 0,
-        }
-    }
-
-    pub fn expired(&self, now: Instant) -> bool {
-        now >= self.deadline
-    }
-
-    pub fn receive(&mut self, now: Instant, total_bytes: u64) -> Option<f64> {
-        if self.expired(now) {
-            return None;
-        }
-        self.packets += 1;
-        let (first, bytes) = *self.first.get_or_insert((now, total_bytes));
-        (self.packets == PROBE_PACKETS).then(|| {
-            (total_bytes - bytes) as f64 / now.duration_since(first).as_secs_f64().max(0.02)
-        })
+        self.stable_for = Duration::ZERO;
     }
 }
 
@@ -181,9 +161,8 @@ mod tests {
 
     #[test]
     fn rate_follows_the_average_of_sustained_delivery() {
-        let mut link = Link::new(244, 20_000.0);
-        let current = link.preferred().rate;
-        assert!(current > 16_000);
+        let mut link = Link::new(244);
+        let current = 16_000;
         let second = Duration::from_secs(1);
         assert!(link.record_delivery(current, 5900, second, 12).is_none());
         let lower = link.record_delivery(current, 6100, second, 12).unwrap();
@@ -193,19 +172,35 @@ mod tests {
         assert!(link.record_delivery(6000, 3800, second, 3).is_none());
         let weaker = link.record_delivery(6000, 3846, second, 3).unwrap();
         assert_eq!(weaker.rate, 3823);
-        let recovered = link.record_probe(16_000.0, weaker.rate);
-        assert!(recovered.rate > 6000 && recovered.rate < 24_000);
+        for _ in 0..7 {
+            assert!(link.record_delivery(weaker.rate, 3823, second, 0).is_none());
+        }
+        let recovered = link.record_delivery(weaker.rate, 3823, second, 0).unwrap();
+        assert_eq!(recovered.rate, 4300);
     }
 
     #[test]
     fn brief_delivery_jitter_keeps_the_current_settings() {
-        let mut link = Link::new(512, 3200.0);
+        let mut link = Link::new(512);
         let duration = Duration::from_millis(1040);
         // A perfectly healthy 6 kHz stream delivers six 168 ms packets in
         // most windows. Two windows can contain fewer samples than expected.
         assert!(link.record_delivery(6000, 6048, duration, 0).is_none());
         assert!(link.record_delivery(6000, 6048, duration, 0).is_none());
-        assert!(link.record_delivery(6000, 7056, duration, 0).is_none());
+        assert_eq!(
+            link.record_delivery(6000, 7056, duration, 0).unwrap().rate,
+            9000
+        );
+    }
+
+    #[test]
+    fn an_empty_receive_window_does_not_set_a_rate_or_trigger_an_increase() {
+        let mut link = Link::new(244);
+        let second = Duration::from_secs(1);
+        assert!(link.record_delivery(6000, 2000, second, 3).is_none());
+        assert!(link.record_delivery(6000, 0, second, 0).is_none());
+        assert!(link.record_delivery(6000, 6000, second, 0).is_none());
+        assert!(link.record_delivery(6000, 6000, second, 0).is_none());
     }
 
     #[test]

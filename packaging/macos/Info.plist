@@ -8,7 +8,7 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>PhoneMic.icns</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>20</string>
+    <key>CFBundleVersion</key><string>24</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>扫描并连接你的手机，以蓝牙接收麦克风音频。</string>

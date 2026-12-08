@@ -13,6 +13,10 @@
 "关闭摄像头" = "Stop camera";
 "开启摄像头" = "Start camera";
 "摄像头需要 Wi‑Fi 连接。" = "The camera requires a Wi‑Fi connection.";
+"配对电脑并连通 Wi‑Fi 后，再开启摄像头。" = "Pair with your computer and connect over Wi-Fi to start the camera.";
+"声音大小" = "Sound level";
+"采样率" = "Sample rate";
+"无信号" = "No signal";
 "切到后置" = "Rear camera";
 "切到前置" = "Front camera";
 "点「开始广播」，再在电脑端输入配对码。" = "Start broadcasting, then enter the displayed code on your computer.";

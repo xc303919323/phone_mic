@@ -64,7 +64,6 @@ public final class PhoneMicService extends Service {
     private static final byte[] LIVE = "PM5LIVE".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] PAUSED = "PM5PAUSE".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RESET = "PM5RESET".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] VIDEO_REQUEST = "PMVREQ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_OFF = "PMVOFF".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_SWITCH = "PMVSW".getBytes(StandardCharsets.US_ASCII);
     private static final String CHANNEL = "phonemic_capture";
@@ -92,6 +91,7 @@ public final class PhoneMicService extends Service {
 
     interface Listener {
         void onState(State current);
+        void onMeter(int peak, int rate);
     }
 
     interface CameraControl {
@@ -110,6 +110,8 @@ public final class PhoneMicService extends Service {
     private final Set<Listener> listeners = new HashSet<>();
     private final LocalBinder binder = new LocalBinder();
     private State state = new State(Phase.IDLE, R.string.service_idle, null);
+    private int micPeak;
+    private int streamRate;
     private NotificationManager notifications;
     private boolean foreground;
     private volatile Session session;
@@ -131,6 +133,7 @@ public final class PhoneMicService extends Service {
     void observe(Listener listener) {
         listeners.add(listener);
         listener.onState(state);
+        listener.onMeter(micPeak, streamRate);
     }
 
     void removeListener(Listener listener) {
@@ -151,14 +154,10 @@ public final class PhoneMicService extends Service {
         return current != null && current.cameraLan('A') != null;
     }
 
-    void requestCameraWifi() {
-        Session current = session;
-        if (current != null && current.audioConfigured && current.cameraLan() == null
-                && current.videoSource != 'W' && current.direct.supportsParallel()) {
-            current.cameraRequested = true;
-            current.videoState = VIDEO_REQUEST;
-            current.pump();
-        }
+    private void reportMeter(int peak, int rate) {
+        micPeak = peak;
+        streamRate = rate;
+        for (Listener listener : listeners) listener.onMeter(peak, rate);
     }
 
     void cameraFrame(byte[] picture) {
@@ -307,13 +306,11 @@ public final class PhoneMicService extends Service {
         private boolean wantsAudio;
         private long lastContact;
         private boolean sending;
-        private boolean sendingAudio;
         private int generation;
         private int testedPayload;
         private int payload;
         private byte[] testPacket;
         private int testRemaining;
-        private int submittedPackets;
         private int rejected;
         private boolean audioConfigured;
         private volatile int audioRate;
@@ -539,11 +536,14 @@ public final class PhoneMicService extends Service {
                 if (directToken == DirectFragments.token(bytes)) closeDirect();
                 return true;
             }
-            if (cameraRequested && bytes.length > 8 && bytes.length <= 20
+            if (bytes.length > 8 && bytes.length <= 20
                     && (videoSource == 'A' || videoSource == 'D')) {
-                if (command.startsWith("DTMP")) {
+                if (command.startsWith("DTMP") && cameraControl != null && direct.supportsParallel()) {
                     byte[] offer = directOffer.accept(bytes, 96);
-                    if (offer != null) prepareDirect(DirectFragments.token(bytes), offer);
+                    if (offer != null) {
+                        cameraRequested = true;
+                        prepareDirect(DirectFragments.token(bytes), offer);
+                    }
                     return true;
                 }
                 if (command.startsWith("DVID") && DirectFragments.token(bytes) == directToken
@@ -825,9 +825,9 @@ public final class PhoneMicService extends Service {
             microphone = input;
             audioConfigured = true;
             wantsAudio = true;
-            submittedPackets = 0;
             if (direct.supportsParallel()) directNotice = new byte[]{'P', 'M', 'D', 'C'};
             publish(Phase.LIVE, R.string.live_hint, null);
+            reportMeter(0, audioRate);
             pendingState = recovering ? RESET : LIVE;
             pump();
             int maximum = payload;
@@ -835,10 +835,12 @@ public final class PhoneMicService extends Service {
         }
 
         private void capture(AudioRecord input, int maximum) {
-            BleCodec codec = new BleCodec(input.getSampleRate(), maximum, audioRate);
+            int encodedRate = audioRate;
+            BleCodec codec = new BleCodec(input.getSampleRate(), maximum, encodedRate);
             short[] raw = new short[input.getSampleRate() / 50];
             int peak = 0;
-            long lastReport = SystemClock.elapsedRealtime();
+            long lastMeter = SystemClock.elapsedRealtime();
+            long lastMuteCheck = lastMeter;
             try {
                 while (microphone == input) {
                     int count = input.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
@@ -849,6 +851,7 @@ public final class PhoneMicService extends Service {
                         peak = Math.max(peak, Math.abs((int) sample));
                         byte[] packet = codec.push(sample, requested);
                         if (packet == null) continue;
+                        encodedRate = (packet[1] & 255) | ((packet[2] & 255) << 8);
                         main.post(() -> {
                             if (microphone != input) return;
                             if (packets.size() == 4) packets.removeFirst();
@@ -857,11 +860,14 @@ public final class PhoneMicService extends Service {
                         });
                     }
                     long now = SystemClock.elapsedRealtime();
-                    if (now - lastReport >= 1000) {
+                    if (now - lastMeter >= 100) {
                         int level = peak;
-                        main.post(() -> updateCaptureStatus(input, level));
+                        int rate = encodedRate;
+                        boolean checkMute = now - lastMuteCheck >= 1000;
+                        main.post(() -> updateCaptureStatus(input, level, rate, checkMute));
                         peak = 0;
-                        lastReport = now;
+                        lastMeter = now;
+                        if (checkMute) lastMuteCheck = now;
                     }
                 }
             } finally {
@@ -881,20 +887,16 @@ public final class PhoneMicService extends Service {
             }
         }
 
-        private void updateCaptureStatus(AudioRecord input, int peak) {
+        private void updateCaptureStatus(AudioRecord input, int peak, int rate, boolean checkMute) {
             if (input != microphone) return;
-            if (Build.VERSION.SDK_INT >= 29) {
+            reportMeter(peak, rate);
+            if (checkMute && Build.VERSION.SDK_INT >= 29) {
                 AudioRecordingConfiguration configuration = input.getActiveRecordingConfiguration();
-                if (configuration != null && configuration.isClientSilenced()) {
-                    publish(Phase.LIVE, R.string.mic_system_muted, null);
-                    return;
+                int message = configuration != null && configuration.isClientSilenced()
+                        ? R.string.mic_system_muted : R.string.live_hint;
+                if (state.message != message) {
+                    publish(Phase.LIVE, message, null);
                 }
-            }
-            if (peak == 0) {
-                publish(Phase.LIVE, R.string.mic_silence, null, submittedPackets);
-            } else {
-                String level = String.format(Locale.ROOT, "%.0f dBFS", 20 * Math.log10(peak / 32768.0));
-                publish(Phase.LIVE, R.string.mic_packet_count, null, level, submittedPackets);
             }
         }
 
@@ -921,8 +923,7 @@ public final class PhoneMicService extends Service {
             }
             byte[] packet = microphone == null ? null : packets.peekFirst();
             if (packet != null) {
-                sendingAudio = send(packet);
-                if (sendingAudio) packets.removeFirst();
+                if (send(packet)) packets.removeFirst();
                 else main.postDelayed(this::pump, 10);
             } else if (microphone != null && testRemaining > 0) {
                 sendTestPacket();
@@ -950,12 +951,6 @@ public final class PhoneMicService extends Service {
             main.post(() -> {
                 if (session != this || !device.equals(client)) return;
                 sending = false;
-                if (!sendingAudio) {
-                    pump();
-                    return;
-                }
-                sendingAudio = false;
-                if (result == BluetoothGatt.GATT_SUCCESS) submittedPackets++;
                 pump();
             });
         }
@@ -976,7 +971,6 @@ public final class PhoneMicService extends Service {
             videoState = null;
             client = null;
             sending = false;
-            sendingAudio = false;
             generation++;
             payload = 0;
             audioConfigured = false;

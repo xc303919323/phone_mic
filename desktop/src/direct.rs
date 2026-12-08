@@ -146,10 +146,16 @@ impl Link {
 
     pub fn select(&mut self, preference: Preference) {
         self.preference = preference;
+        if preference == Preference::Wifi {
+            self.camera_requested = false;
+        }
         self.retry();
     }
 
     pub fn retry(&mut self) {
+        if self.phone_supported && self.preference == Preference::DirectWifi {
+            self.camera_requested = true;
+        }
         if matches!(self.stage, Stage::Failed) {
             self.stage = Stage::Idle;
             self.inbox.set_direct(DirectStatus::Ready);
@@ -313,6 +319,22 @@ impl Link {
         self.inbox.set_direct(DirectStatus::AwaitingFrames);
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selecting_direct_wifi_can_prepare_video_before_the_camera_opens() {
+    let mut link = Link::new(Arc::new(Inbox::default()));
+    link.phone_supported = true;
+    assert!(!link.camera_requested);
+    link.select(Preference::DirectWifi);
+    assert!(link.camera_requested);
+    link.camera_closed();
+    assert!(!link.camera_requested);
+    link.retry();
+    assert!(link.camera_requested);
+    link.select(Preference::Wifi);
+    assert!(!link.camera_requested);
 }
 
 fn fragments(prefix: &[u8; 4], token: u16, bytes: &[u8]) -> VecDeque<Vec<u8>> {

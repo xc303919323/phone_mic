@@ -14,7 +14,8 @@
     <string name="camera">摄像头</string>
     <string name="camera_hint">在电脑端查看手机画面。</string>
     <string name="camera_open">开启摄像头</string>
-    <string name="camera_wifi_required">摄像头需要 Wi‑Fi 连接。</string>
+    <string name="camera_connect_first">配对电脑并连通 Wi‑Fi 后，再开启摄像头。</string>
+    <string name="camera_route_connecting">正在切换 Wi‑Fi 视频通路…</string>
     <string name="camera_close">关闭摄像头</string>
     <string name="camera_opening">正在开启摄像头…</string>
     <string name="camera_permissions">请允许摄像头访问。</string>
@@ -63,7 +64,10 @@
     <string name="audio_channel_unconfirmed">电脑未确认音频通道。请在电脑端重新连接。</string>
     <string name="live_hint">正在向电脑发送声音。可在通知栏暂停或停止。</string>
     <string name="mic_system_muted">系统已静音。请检查麦克风开关或占用麦克风的应用。</string>
-    <string name="mic_packet_count">麦克风 %1$s · 已发送 %2$d 个音频包</string>
-    <string name="mic_silence">麦克风无信号 · 已发送 %1$d 个音频包</string>
+    <string name="sound_level">声音大小</string>
+    <string name="no_sound">无信号</string>
+    <string name="sound_level_value">%1$d dBFS</string>
+    <string name="sample_rate">采样率</string>
+    <string name="sample_rate_value">%1$,d Hz</string>
     <string name="pairing_hint">在电脑端搜索这台手机，然后输入配对码。</string>
 </resources>

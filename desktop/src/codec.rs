@@ -14,20 +14,6 @@ pub fn frames_per_packet(rate: u16, maximum: usize) -> usize {
     2 * (packet_bytes(rate, maximum) - HEADER)
 }
 
-pub fn bytes_per_second(rate: u16, maximum: usize) -> f64 {
-    f64::from(rate) * packet_bytes(rate, maximum) as f64 / frames_per_packet(rate, maximum) as f64
-}
-
-pub fn rate_for_budget(bytes_per_second: f64, maximum: usize) -> u16 {
-    // Use full BLE packets at low link speeds, with a 200 ms limit on the
-    // amount of audio held for a packet.
-    let payload_budget = (bytes_per_second - (MIN_PACKETS_PER_SECOND * HEADER) as f64)
-        .min(bytes_per_second * (maximum - HEADER) as f64 / maximum as f64);
-    (2.0 * payload_budget)
-        .floor()
-        .clamp(f64::from(MIN_RATE), f64::from(MAX_RATE)) as u16
-}
-
 const STEP: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
     73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
@@ -142,10 +128,8 @@ mod tests {
     }
 
     #[test]
-    fn throughput_accounts_for_ble_headers() {
-        assert!(rate_for_budget(bytes_per_second(6000, 244), 244).abs_diff(6000) <= 1);
-        assert_eq!(rate_for_budget(5000.0, 20), 6000);
-        assert_eq!(bytes_per_second(6000, 20), 5000.0);
+    fn notification_size_leaves_space_for_the_audio_header() {
+        assert_eq!(frames_per_packet(6000, 20), 24);
         assert_eq!(packet_bytes(6000, 512), 512);
     }
 }

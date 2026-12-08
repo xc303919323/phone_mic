@@ -14,7 +14,8 @@
     <string name="camera">Camera</string>
     <string name="camera_hint">View your phone camera on the computer.</string>
     <string name="camera_open">Start camera</string>
-    <string name="camera_wifi_required">The camera requires a Wi‑Fi connection.</string>
+    <string name="camera_connect_first">Pair with your computer and connect over Wi-Fi to start the camera.</string>
+    <string name="camera_route_connecting">Switching the Wi-Fi video connection…</string>
     <string name="camera_close">Stop camera</string>
     <string name="camera_opening">Starting camera…</string>
     <string name="camera_permissions">Allow camera access to start video.</string>
@@ -63,7 +64,10 @@
     <string name="audio_channel_unconfirmed">The computer did not confirm the audio channel. Reconnect from the computer.</string>
     <string name="live_hint">Sending audio to your computer. Use the notification to pause or stop.</string>
     <string name="mic_system_muted">The system muted the microphone. Check the microphone switch and other apps.</string>
-    <string name="mic_packet_count">Mic %1$s · %2$d packets sent</string>
-    <string name="mic_silence">No mic signal · %1$d packets sent</string>
+    <string name="sound_level">Sound level</string>
+    <string name="no_sound">No signal</string>
+    <string name="sound_level_value">%1$d dBFS</string>
+    <string name="sample_rate">Sample rate</string>
+    <string name="sample_rate_value">%1$,d Hz</string>
     <string name="pairing_hint">Find this phone on your computer and enter the pairing code.</string>
 </resources>

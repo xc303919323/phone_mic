@@ -23,6 +23,7 @@ import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -44,11 +45,15 @@ public final class BleActivity extends Activity {
     private TextView badge;
     private TextView headline;
     private TextView description;
+    private LinearLayout meters;
+    private Meter soundMeter;
+    private Meter sampleRateMeter;
     private LinearLayout codePanel;
     private TextView code;
     private Button mainAction;
     private Button stopAction;
     private LinearLayout cameraPanel;
+    private LinearLayout cameraActions;
     private TextView cameraStatus;
     private Button cameraAction;
     private Button cameraSwitch;
@@ -56,7 +61,11 @@ public final class BleActivity extends Activity {
     private boolean cameraFront;
     private boolean cameraSwitching;
     private CameraFeed camera;
-    private final PhoneMicService.Listener listener = this::render;
+    private final PhoneMicService.Listener listener = new PhoneMicService.Listener() {
+        @Override public void onState(PhoneMicService.State current) { render(current); }
+
+        @Override public void onMeter(int peak, int rate) { renderMeter(peak, rate); }
+    };
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((PhoneMicService.LocalBinder) binder).service();
@@ -148,6 +157,11 @@ public final class BleActivity extends Activity {
         description.setLineSpacing(dp(3), 1);
         addWithTop(card, description, 8);
 
+        meters = column();
+        soundMeter = new Meter(meters, R.string.sound_level);
+        sampleRateMeter = new Meter(meters, R.string.sample_rate);
+        addWithTop(card, meters, 16);
+
         codePanel = column();
         codePanel.setPadding(dp(14), dp(12), dp(14), dp(13));
         codePanel.setBackground(shape(SOFT_ACCENT, 13, 0));
@@ -190,10 +204,8 @@ public final class BleActivity extends Activity {
         cameraAction.setMinHeight(dp(44));
         cameraAction.setOnClickListener(view -> {
             if (camera != null) stopCamera();
-            else if (service == null || !service.cameraWifiReady()) {
-                if (service != null) service.requestCameraWifi();
-                cameraStatus.setText(getString(R.string.camera_wifi_required));
-            } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            else if (service == null || !service.cameraWifiReady()) updateCameraRoute();
+            else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, 2);
             } else startCamera();
         });
@@ -201,7 +213,7 @@ public final class BleActivity extends Activity {
         cameraSwitch.setMinHeight(dp(44));
         cameraSwitch.setOnClickListener(view -> selectLens(!cameraFront));
         cameraSwitch.setVisibility(View.GONE);
-        LinearLayout cameraActions = new LinearLayout(this);
+        cameraActions = new LinearLayout(this);
         cameraActions.addView(cameraAction, new LinearLayout.LayoutParams(0, dp(44), 1f));
         LinearLayout.LayoutParams lensLayout = new LinearLayout.LayoutParams(0, dp(44), 1f);
         lensLayout.leftMargin = dp(10);
@@ -236,7 +248,7 @@ public final class BleActivity extends Activity {
 
     @Override
     protected void onStop() {
-        stopCamera();
+        if (camera != null) stopCamera();
         if (service != null) {
             service.setCameraControl(null);
             service.removeListener(listener);
@@ -252,10 +264,12 @@ public final class BleActivity extends Activity {
         boolean activeClient = current.phase == PhoneMicService.Phase.LIVE
                 || current.phase == PhoneMicService.Phase.PAUSED;
         if (!activeClient) stopCamera();
-        cameraPanel.setVisibility(activeClient && lenses != 0 ? View.VISIBLE : View.GONE);
+        updateCameraRoute();
         stopAction.setVisibility(activeClient ? View.VISIBLE : View.GONE);
         codePanel.setVisibility(current.code == null ? View.GONE : View.VISIBLE);
         code.setText(current.code);
+        meters.setVisibility(current.phase == PhoneMicService.Phase.LIVE ? View.VISIBLE : View.GONE);
+        description.setVisibility(current.message == R.string.live_hint ? View.GONE : View.VISIBLE);
         description.setText(getString(current.message, current.args));
         switch (current.phase) {
             case LIVE:
@@ -280,6 +294,14 @@ public final class BleActivity extends Activity {
                 mainAction.setText(getString(R.string.broadcast_start));
                 break;
         }
+    }
+
+    private void renderMeter(int peak, int rate) {
+        if (state.phase != PhoneMicService.Phase.LIVE) return;
+        double db = peak == 0 ? -60 : 20 * Math.log10(peak / 32768.0);
+        soundMeter.set(peak == 0 ? getString(R.string.no_sound)
+                : getString(R.string.sound_level_value, Math.round(db)), (db + 60) / 60);
+        sampleRateMeter.set(getString(R.string.sample_rate_value, rate), rate / (double) BleCodec.CAPTURE_RATE);
     }
 
     private void requestStart() {
@@ -336,7 +358,7 @@ public final class BleActivity extends Activity {
         PhoneMicService connected = service;
         if (connected == null || camera != null || cameraPanel.getVisibility() != View.VISIBLE) return;
         if (!connected.cameraWifiReady()) {
-            cameraStatus.setText(getString(R.string.camera_wifi_required));
+            updateCameraRoute();
             return;
         }
         cameraSwitching = true;
@@ -407,10 +429,17 @@ public final class BleActivity extends Activity {
     private void updateCameraRoute() {
         if (cameraStatus == null) return;
         if (camera != null && (service == null || !service.hasCameraWifi())) stopCamera();
-        boolean ready = service != null && service.cameraWifiReady();
+        boolean paired = state.phase == PhoneMicService.Phase.LIVE || state.phase == PhoneMicService.Phase.PAUSED;
+        boolean ready = paired && service != null && service.cameraWifiReady();
+        boolean controls = ready || camera != null;
+        boolean awaitingPair = state.phase == PhoneMicService.Phase.IDLE || state.phase == PhoneMicService.Phase.WAITING;
+        cameraPanel.setVisibility(lenses != 0 && (controls || awaitingPair) ? View.VISIBLE : View.GONE);
+        cameraActions.setVisibility(controls ? View.VISIBLE : View.GONE);
         cameraSwitch.setEnabled(ready && !cameraSwitching);
-        if (!ready) {
-            cameraStatus.setText(R.string.camera_wifi_required);
+        if (awaitingPair) {
+            cameraStatus.setText(R.string.camera_connect_first);
+        } else if (!ready) {
+            cameraStatus.setText(R.string.camera_route_connecting);
         } else if (camera == null) {
             cameraStatus.setText(R.string.camera_hint);
         } else if (!cameraSwitching) {
@@ -420,6 +449,34 @@ public final class BleActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private final class Meter {
+        private final TextView value;
+        private final ProgressBar progress;
+
+        Meter(LinearLayout parent, int label) {
+            LinearLayout row = new LinearLayout(BleActivity.this);
+            row.addView(text(getString(label), 14, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+            value = text("", 13, MUTED, false);
+            row.addView(value);
+            addWithTop(parent, row, 9);
+
+            progress = new ProgressBar(BleActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+            progress.setMax(1000);
+            progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            progress.setProgressBackgroundTintList(ColorStateList.valueOf(SOFT_ACCENT));
+            progress.setContentDescription(getString(label));
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(8));
+            layout.topMargin = dp(6);
+            parent.addView(progress, layout);
+        }
+
+        void set(String label, double fraction) {
+            if (!label.contentEquals(value.getText())) value.setText(label);
+            int position = (int) Math.round(1000 * Math.max(0, Math.min(1, fraction)));
+            if (progress.getProgress() != position) progress.setProgress(position, true);
+        }
     }
 
     private LinearLayout column() {

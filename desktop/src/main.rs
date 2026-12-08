@@ -7,6 +7,7 @@ mod gain;
 mod lang;
 mod recording;
 mod sink;
+mod tray;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -23,15 +24,13 @@ const SERVICE: Uuid = uuid!("a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45e");
 const AUDIO: Uuid = uuid!("a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45f");
 const CONTROL: Uuid = uuid!("a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb460");
 const PROBE: &[u8] = b"PM5!\xff";
-const RATE_TEST: &[u8] = b"PM5?\xff";
 const FAST_START: u8 = 1;
 const METER_INTERVAL: Duration = Duration::from_millis(80);
-const PROBE_INTERVAL: Duration = Duration::from_secs(8);
+const AUDIO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 enum LinkUpdate {
     Apply(audio::Settings),
-    Measure,
     Ping,
 }
 
@@ -522,8 +521,8 @@ async fn stream(
     })
     .await
     .context("未收到手机的音频包大小测试")??;
-    let mut link = audio::Link::new(packet_bytes, 0.0);
-    let mut settings = link.preferred();
+    let mut link = audio::Link::new(packet_bytes);
+    let mut settings = audio::Settings::INITIAL;
     let mut desired_settings = settings;
     let samples = Arc::new(sink::PlaybackBuffer::new(
         (codec::PCM_RATE / 2) as usize,
@@ -554,7 +553,7 @@ async fn stream(
     })?;
     #[cfg(target_os = "macos")]
     let _awake = ble::IdleSleepGuard::start();
-    *started = true;
+    *started = capture == Capture::Paused;
     camera.recordings.set_sample_rate(codec::PCM_RATE);
     if capture == Capture::Live {
         report(Feedback::Stage("手机麦克风已开启，正在等待第一批音频…"));
@@ -572,7 +571,6 @@ async fn stream(
     let send_link_update = |update| async move {
         let command = match update {
             LinkUpdate::Apply(settings) => settings.command(),
-            LinkUpdate::Measure => String::from("MEASURE"),
             LinkUpdate::Ping => String::from("PING"),
         };
         (
@@ -581,7 +579,6 @@ async fn stream(
         )
     };
     let mut link_update = None;
-    let mut probe: Option<audio::BandwidthProbe> = None;
     let mut playback = audio::Playback::default();
     let mut listening: Option<Listening> = None;
     let mut levels = Levels {
@@ -594,8 +591,7 @@ async fn stream(
     let mut measured_at = started_at;
     let mut measured_samples = 0;
     let mut measured_drops = 0;
-    let mut received_bytes = 0;
-    let mut next_probe = started_at + Duration::from_millis(700);
+    let mut empty_audio_for = Duration::ZERO;
     let mut measure_delivery_after = started_at + Duration::from_secs(2);
     let mut input_peak: f32 = 0.0;
     let mut heartbeat = tokio::time::interval_at(started_at + METER_INTERVAL, METER_INTERVAL);
@@ -623,8 +619,6 @@ async fn stream(
                         settings = next;
                     }
                     LinkUpdate::Apply(_) => desired_settings = settings,
-                    LinkUpdate::Measure if !accepted => probe = None,
-                    LinkUpdate::Measure => {}
                     LinkUpdate::Ping => {
                         if !health.check_reply(Instant::now(), accepted) {
                             return Err(LinkLost.into());
@@ -690,17 +684,22 @@ async fn stream(
                     report(Feedback::Monitor(Err("监听已中断。请检查系统声音输出。")));
                 }
                 let now = Instant::now();
-                if probe.as_ref().is_some_and(|probe| probe.expired(now)) {
-                    probe = None;
-                }
                 if now.duration_since(measured_at) >= Duration::from_secs(1) {
                     let elapsed = now.duration_since(measured_at);
                     let actual_samples = levels.samples - measured_samples;
-                    if capture == Capture::Live && now >= measure_delivery_after && link_update.is_none() {
+                    let regular_window = elapsed <= Duration::from_secs(2);
+                    if capture == Capture::Live && actual_samples == 0 && regular_window {
+                        empty_audio_for += elapsed;
+                        if empty_audio_for >= AUDIO_TIMEOUT {
+                            report(Feedback::Stage("持续未收到手机音频，正在恢复连接…"));
+                            return Err(LinkLost.into());
+                        }
+                    } else {
+                        empty_audio_for = Duration::ZERO;
+                    }
+                    if capture == Capture::Live && regular_window && now >= measure_delivery_after && link_update.is_none() {
                         if let Some(next) = link.record_delivery(levels.source_rate, actual_samples, elapsed, levels.dropped - measured_drops) {
                             desired_settings = next;
-                            probe = None;
-                            next_probe = now + PROBE_INTERVAL;
                         }
                     } else {
                         link.reset_delivery();
@@ -718,12 +717,6 @@ async fn stream(
                     link_update = Some(Box::pin(send_link_update(LinkUpdate::Ping)));
                 } else if refresh.is_none() && link_update.is_none() && desired_settings != settings {
                     link_update = Some(Box::pin(send_link_update(LinkUpdate::Apply(desired_settings))));
-                } else if refresh.is_none() && link_update.is_none() && probe.is_none()
-                    && capture == Capture::Live && now >= next_probe
-                {
-                    probe = Some(audio::BandwidthProbe::new(now));
-                    next_probe = now + PROBE_INTERVAL;
-                    link_update = Some(Box::pin(send_link_update(LinkUpdate::Measure)));
                 }
                 if refresh.is_none() && link_update.is_none() {
                     direct.poll(phone, control).await;
@@ -753,14 +746,6 @@ async fn stream(
             notification = notifications.next() => {
                 let item = notification.context(LinkLost)?;
                 if item.uuid != AUDIO {
-                    continue;
-                }
-                received_bytes += item.value.len() as u64;
-                if item.value.len() == packet_bytes && item.value.starts_with(RATE_TEST) {
-                    if let Some(speed) = probe.as_mut().and_then(|probe| probe.receive(Instant::now(), received_bytes)) {
-                        probe = None;
-                        desired_settings = link.record_probe(speed, levels.source_rate);
-                    }
                     continue;
                 }
                 if direct.notification(&item.value).await {
@@ -794,8 +779,7 @@ async fn stream(
                         *previous_capture = capture;
                         playback = audio::Playback::default();
                         link.reset_delivery();
-                        probe = None;
-                        next_probe = now + PROBE_INTERVAL;
+                        empty_audio_for = Duration::ZERO;
                         measure_delivery_after = now + Duration::from_secs(2);
                         if capture == Capture::Paused {
                             if listening.take().is_some() {
@@ -844,6 +828,7 @@ async fn stream(
                 levels.packet_bytes = item.value.len();
                 levels.source_rate = packet.rate;
                 if levels.packets == 0 {
+                    *started = true;
                     report(Feedback::Stage("已收到手机音频。在会议软件中选择 PhoneMic 输入。"));
                 }
                 levels.packets += 1;
@@ -903,7 +888,7 @@ mod connection_tests {
 
     #[test]
     fn fast_pairing_starts_in_one_write_and_preserves_pause_on_recovery() {
-        let settings = audio::Link::new(244, 0.0).preferred();
+        let settings = audio::Settings::INITIAL;
         assert_eq!(
             capture_start_commands(244, true, settings, Capture::Live).unwrap(),
             (None, "START:244:6000:L".into())

@@ -32,13 +32,13 @@ BLE 服务 UUID 为 `a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45e`。结尾 `45f` 是加
 
 单声道音频包包含标记 `A`、小端 16 位采样率、小端 16 位序号、小端 16 位预测样本和 1 字节 ADPCM 步长索引。4 位样本差值按低位优先打包。音频尽量使用整个 BLE 包，每包最多包含 200 毫秒音频，可独立解码。电脑按每包采样率转换到 48 kHz PCM 后送给系统虚拟麦克风，开启录制或输出调试时也会将同一份音频送去录制或监听。
 
-手机在音频包边界改变发送采样率。电脑发现连续两个测量窗口接收不足时，使用这段时间的平均接收样本数调整采样率。麦克风启动后，`MEASURE` 请求手机在音频包之后发送低优先级测试包。暂停使用 `PAUSE`，恢复使用 `RESUME`，手机分别以 `PM5PAUSE` 和 `PM5LIVE` 回报状态。系统中断后恢复采集时，手机发送 `PM5RESET`，让电脑切换到新的音频包序号。
+手机在音频包边界改变发送采样率。电脑发现连续两个测量窗口接收不足时，使用这段时间的平均接收样本数调整采样率。稳定接收多个窗口后，电脑根据实时音频接收量小步上调采样率。收音时持续约 5 秒未收到有效音频包会触发重连。暂停使用 `PAUSE`，恢复使用 `RESUME`，手机分别以 `PM5PAUSE` 和 `PM5LIVE` 回报状态。系统中断后恢复采集时，手机发送 `PM5RESET`，让电脑切换到新的音频包序号。
 
 收音和暂停期间，电脑都通过 `PING` 验证手机仍然可达。短暂没有音频或电脑唤醒时，电脑先发探测并根据应答判断连接。确认掉线后，电脑重新获取同一蓝牙设备的 GATT 对象，并使用内存中的配对码重新认证。手机收到同一电脑的有效配对码时可替换旧会话。macOS 连接期间通过 `caffeinate -i` 避免自动闲置睡眠。Android 已授权会话用部分唤醒锁维持运行，麦克风服务可在退出界面后持续运行，可通过手机通知停止。
 
 桌面在已认证的 BLE 通道里发送局域网地址、会话密钥和信号源选择。手机收到 AES‑128‑GCM 加密的握手响应后才开放该 Wi‑Fi 通路的摄像头控制。视频采用独立的 1280×720 JPEG 帧，发送端只保留最新帧，以限制拥堵带来的延迟。
 
-Android 会在支持本地双 Wi‑Fi 时发送 `PMDC`。用户点击「开启摄像头」而当前通路不可用时，手机可以用 `PMVREQ` 请求先建立点对点 Wi‑Fi。桌面先创建临时直连网络，再通过已配对的 BLE 通道用 `DTMP` 分片发送随机 SSID 和 WPA2 密码。手机加入后用 `PMDR` 回报网络的本地服务器地址。桌面只在该地址监听，用 `DVID` 分片协商独立的加密视频连接。Android 通过 `WifiNetworkSpecifier` 请求并行的本地网络，仅把视频套接字绑定到该网络。关闭摄像头、断开会话或直连超时时释放临时网络。相关 API 见 [Android Wi‑Fi Network Request](https://developer.android.com/develop/connectivity/wifi/wifi-bootstrap)。
+Android 会在支持本地双 Wi‑Fi 时发送 `PMDC`。用户在桌面端选择「点对点 Wi‑Fi」后，桌面创建临时直连网络，并通过已配对的 BLE 通道用 `DTMP` 分片发送随机 SSID 和 WPA2 密码。手机加入后用 `PMDR` 回报网络的本地服务器地址。桌面只在该地址监听，用 `DVID` 分片协商独立的加密视频连接。Android 通过 `WifiNetworkSpecifier` 请求并行的本地网络，仅把视频套接字绑定到该网络。关闭摄像头、断开会话或直连超时时释放临时网络。相关 API 见 [Android Wi‑Fi Network Request](https://developer.android.com/develop/connectivity/wifi/wifi-bootstrap)。
 
 - Windows 10 或更新版本通过系统的 Wi‑Fi Direct Group Owner 建立独立端口。无线驱动需支持该模式，Windows 移动热点会占用同一功能。见 [Microsoft Wi‑Fi Direct 文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/partnerapps/wi-fi-direct)。
 - Linux 通过 NetworkManager 在空闲的独立无线接口上创建临时接入点。共用网卡时需要驱动声明客户端与接入点并发，系统需提供能并行使用的虚拟接口，或允许通过 `iw` 创建它。直连使用现有连接的信道。NetworkManager 的 DHCP 共享功能为手机分配地址，直连接口在电脑端不设为默认路由。

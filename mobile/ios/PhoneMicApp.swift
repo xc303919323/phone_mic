@@ -57,7 +57,15 @@ struct PhoneMicApp: App {
                     VStack(alignment: .leading, spacing: 16) {
                         Text(language.text(phone.connected ? (phone.paused ? "麦克风已暂停" : "麦克风已开启") : "连接电脑"))
                             .font(.title2.bold())
-                        Text(language.text(phone.status)).foregroundStyle(.secondary)
+                        if phone.connected && !phone.paused {
+                            let db = phone.micPeak == 0 ? -60 : 20 * log10(Double(phone.micPeak) / 32768)
+                            meter("声音大小", value: phone.micPeak == 0 ? language.text("无信号") : "\(Int(db.rounded())) dBFS",
+                                  fraction: (db + 60) / 60)
+                            meter("采样率", value: "\(phone.micRate.formatted()) Hz",
+                                  fraction: Double(phone.micRate) / Double(BleCodec.captureRate))
+                        } else {
+                            Text(language.text(phone.status)).foregroundStyle(.secondary)
+                        }
                         if let code = phone.code {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(language.text("配对码")).font(.footnote.weight(.semibold)).foregroundStyle(.blue)
@@ -85,12 +93,12 @@ struct PhoneMicApp: App {
                     .padding(20)
                     .background(Color(uiColor: .secondarySystemGroupedBackground),
                                 in: RoundedRectangle(cornerRadius: 20))
-                    if phone.connected && phone.lenses > 0 {
+                    if phone.lenses > 0 && (!phone.connected || phone.wifiAvailable) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(language.text("摄像头")).font(.title3.bold())
-                            Text(language.text(phone.wifiAvailable ? phone.cameraStatus : "摄像头需要 Wi‑Fi 连接。"))
+                            Text(language.text(phone.connected ? phone.cameraStatus : "配对电脑并连通 Wi‑Fi 后，再开启摄像头。"))
                                 .foregroundStyle(.secondary)
-                            if phone.wifiAvailable {
+                            if phone.connected {
                                 HStack {
                                     Button(language.text(phone.cameraActive ? "关闭摄像头" : "开启摄像头")) {
                                         if phone.cameraActive { phone.closeCamera() }
@@ -124,6 +132,20 @@ struct PhoneMicApp: App {
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
                 phone.updateCameraOrientation()
             }
+        }
+    }
+
+    private func meter(_ title: String, value: String, fraction: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(language.text(title)).font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(value).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            ProgressView(value: max(0, min(1, fraction)))
+                .tint(.blue)
+                .accessibilityLabel(language.text(title))
+                .accessibilityValue(value)
         }
     }
 }
@@ -193,6 +215,8 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
     @Published private(set) var active = false
     @Published private(set) var connected = false
     @Published private(set) var paused = false
+    @Published private(set) var micPeak = 0
+    @Published private(set) var micRate = 0
     @Published private(set) var code: String?
     @Published private(set) var status = "点「开始广播」，再在电脑端输入配对码。"
     let lenses = PhoneCamera.lenses
@@ -216,6 +240,7 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             if type == .began {
                 self.capture?.stop(deactivate: false)
                 self.capture = nil
+                self.micPeak = 0
                 self.pending.removeAll(keepingCapacity: true)
             } else {
                 self.recoverCapture()
@@ -429,15 +454,23 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
 
     private func startCapture(maximumValue: Int, recovering: Bool = false) throws {
         let generation = UUID()
-        let created = try MicCapture(maximumValue: maximumValue, rate: audioRate, generation: generation) { [weak self] packet in
+        let created = try MicCapture(maximumValue: maximumValue, rate: audioRate, generation: generation, send: { [weak self] packet in
             DispatchQueue.main.async {
                 guard let self = self, self.capture?.generation == generation else { return }
                 if self.pending.count >= 4 { self.pending.removeFirst() }
                 self.pending.append(packet)
                 self.flush()
             }
-        }
+        }, meter: { [weak self] peak, rate in
+            DispatchQueue.main.async {
+                guard let self = self, self.capture?.generation == generation else { return }
+                if self.micPeak != peak { self.micPeak = peak }
+                if self.micRate != rate { self.micRate = rate }
+            }
+        })
         capture = created
+        micPeak = 0
+        micRate = audioRate
         connected = true
         paused = false
         code = nil
@@ -694,7 +727,8 @@ private final class MicCapture {
     private var rate: Int
     private var tapInstalled = false
 
-    init(maximumValue: Int, rate: Int, generation: UUID, send: @escaping (Data) -> Void) throws {
+    init(maximumValue: Int, rate: Int, generation: UUID, send: @escaping (Data) -> Void,
+         meter: @escaping (Int, Int) -> Void) throws {
         self.generation = generation
         self.rate = rate
         let sampleRate = Double(BleCodec.captureRate)
@@ -711,6 +745,9 @@ private final class MicCapture {
                 throw NSError(domain: "PhoneMic", code: 1, userInfo: [NSLocalizedDescriptionKey: "麦克风格式不受支持"])
             }
             var encoder = BleCodec(maximum: maximumValue, rate: rate)
+            var peak = 0
+            var meteredFrames = 0
+            var encodedRate = rate
             input.installTap(onBus: 0, bufferSize: 1024, format: nativeFormat) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * sampleRate / nativeFormat.sampleRate)) + 16
@@ -728,7 +765,17 @@ private final class MicCapture {
                 guard result != .error, pcm.frameLength > 0, let channel = pcm.int16ChannelData?.pointee else { return }
                 let rate = self.selectedRate()
                 for sample in UnsafeBufferPointer(start: channel, count: Int(pcm.frameLength)) {
-                    if let packet = encoder.push(sample, rate: rate) { send(packet) }
+                    peak = max(peak, abs(Int(sample)))
+                    if let packet = encoder.push(sample, rate: rate) {
+                        encodedRate = Int(packet[1]) | (Int(packet[2]) << 8)
+                        send(packet)
+                    }
+                }
+                meteredFrames += Int(pcm.frameLength)
+                if meteredFrames >= BleCodec.captureRate / 10 {
+                    meter(peak, encodedRate)
+                    peak = 0
+                    meteredFrames = 0
                 }
             }
             tapInstalled = true
