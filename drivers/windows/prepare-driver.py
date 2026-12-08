@@ -81,3 +81,27 @@ for old, new in {
         raise SystemExit(f"Unexpected WDK INF marker: {old!r}")
     metadata = metadata.replace(old, new)
 inf.write_text(metadata, encoding="utf-16")
+
+resource = source / "SimpleAudioSample.rc"
+metadata = resource.read_text(encoding="utf-8-sig")
+marker = '#include "common.ver"'
+if metadata.count(marker) != 1:
+    raise SystemExit("Unexpected WDK driver version resource.")
+metadata = metadata.replace(
+    marker,
+    '''#undef VER_PRODUCTVERSION
+#undef VER_PRODUCTVERSION_STR
+#undef VER_FILEVERSION
+#undef VER_FILEVERSION_STR
+#undef VER_PRODUCTNAME_STR
+#undef VER_FILEDESCRIPTION_STR
+#define VER_PRODUCTVERSION          0,1,0,0
+#define VER_PRODUCTVERSION_STR      "v0.1"
+#define VER_FILEVERSION             0,1,0,0
+#define VER_FILEVERSION_STR         "v0.1"
+#define VER_PRODUCTNAME_STR          "PhoneMic"
+#define VER_FILEDESCRIPTION_STR      "PhoneMic Loopback Driver"
+
+#include "common.ver"''',
+)
+resource.write_text(metadata, encoding="utf-8")

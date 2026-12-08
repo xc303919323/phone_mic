@@ -30,6 +30,7 @@ final class LanPreview implements AutoCloseable {
     private final SecretKeySpec key;
     private final List<InetSocketAddress> addresses;
     private final ConnectivityManager networks;
+    private final Network directNetwork;
     private final Object pending = new Object();
     private final Thread worker;
     private byte[] next;
@@ -39,9 +40,14 @@ final class LanPreview implements AutoCloseable {
     private volatile Socket socket;
 
     LanPreview(Context context, byte[] key, List<InetSocketAddress> addresses) {
+        this(context, key, addresses, null);
+    }
+
+    LanPreview(Context context, byte[] key, List<InetSocketAddress> addresses, Network directNetwork) {
         this.key = new SecretKeySpec(key, "AES");
         this.addresses = addresses;
         networks = context.getSystemService(ConnectivityManager.class);
+        this.directNetwork = directNetwork;
         worker = new Thread(this::run, "PhoneMic LAN camera");
         worker.start();
     }
@@ -89,7 +95,7 @@ final class LanPreview implements AutoCloseable {
                 try (Socket connection = new Socket()) {
                     socket = connection;
                     if (closed) return;
-                    Network wifi = wifiFor(address);
+                    Network wifi = directNetwork == null ? wifiFor(address) : directNetwork;
                     if (wifi != null) wifi.bindSocket(connection);
                     connection.connect(address, 850);
                     connection.setSoTimeout(2000);

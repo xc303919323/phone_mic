@@ -76,8 +76,8 @@ plist.update(
     CFBundleExecutable="PhoneMic",
     CFBundleName="PhoneMic",
     CFBundleIdentifier="cn.local.phonemic.driver",
-    CFBundleShortVersionString="2.0.0",
-    CFBundleVersion="2",
+    CFBundleShortVersionString="0.1.0",
+    CFBundleVersion="3",
     CFPlugInFactories={factory: "NullAudio_Create"},
     CFPlugInTypes={"443ABAB8-E7B3-491A-B985-BEB9187030DB": [factory]},
 )

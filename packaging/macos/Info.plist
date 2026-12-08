@@ -4,11 +4,11 @@
 <dict>
     <key>CFBundleExecutable</key><string>PhoneMic</string>
     <key>CFBundleIdentifier</key><string>cn.local.phonemic.desktop</string>
-    <key>CFBundleName</key><string>PhoneMic Preview</string>
+    <key>CFBundleName</key><string>PhoneMic</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>PhoneMic.icns</string>
-    <key>CFBundleShortVersionString</key><string>2.0.0</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>14</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>扫描并连接你的手机，以蓝牙接收麦克风音频。</string>

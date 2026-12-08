@@ -1,6 +1,6 @@
 [package]
 name = "phone-mic"
-version = "2.0.0-alpha.9"
+version = "0.1.0"
 edition = "2021"
 
 [dependencies]
@@ -16,11 +16,15 @@ if-addrs = "0.13"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 sys-locale = "0.3"
 tokio = { version = "1.45", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "net", "io-util"] }
-uuid = "1.16"
+uuid = { version = "1.16", features = ["v4"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 cpal = "0.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
 libpulse-binding = "2.30"
 libpulse-simple-binding = "2.29"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = ["Devices_Enumeration", "Devices_WiFiDirect", "Foundation", "Security_Credentials", "Win32_System_WinRT"] }

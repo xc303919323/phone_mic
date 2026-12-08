@@ -60,7 +60,20 @@ public final class BleActivity extends Activity {
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((PhoneMicService.LocalBinder) binder).service();
-            service.setCameraControl(BleActivity.this::selectLens);
+            service.setCameraControl(new PhoneMicService.CameraControl() {
+                @Override public boolean select(boolean front) {
+                    return selectLens(front);
+                }
+
+                @Override public boolean requestDirectWifiPermission() {
+                    if (camera == null || Build.VERSION.SDK_INT < 31) return false;
+                    String[] permissions = Build.VERSION.SDK_INT >= 33
+                            ? new String[]{DirectWifi.permission()}
+                            : new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION};
+                    requestPermissions(permissions, 3);
+                    return true;
+                }
+            });
             service.observe(listener);
         }
 
@@ -277,6 +290,10 @@ public final class BleActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == 3) {
+            if (service != null) service.directPermissionResult();
+            return;
+        }
         if (request == 2) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startCamera();
             else cameraStatus.setText(getString(R.string.camera_permissions));
@@ -354,7 +371,7 @@ public final class BleActivity extends Activity {
         cameraSwitching = true;
         cameraSwitch.setEnabled(false);
         cameraStatus.setText(getString(R.string.camera_switching));
-        if (service != null) service.cameraClosed();
+        if (service != null) service.cameraSwitching();
         camera.select(front);
         return true;
     }

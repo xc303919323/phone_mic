@@ -23,5 +23,6 @@ xcrun clang -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 -bundle \
     "$work/Driver.c" -o "$driver/Contents/MacOS/PhoneMic"
 codesign --force --sign "${PHONEMIC_MAC_SIGNING_IDENTITY:--}" "$driver"
 codesign --verify --deep --strict "$driver"
-pkgbuild --root "$work/root" --identifier cn.local.phonemic.driver \
-    --version 2.0.0.2 --install-location / "$work/PhoneMic-driver.pkg"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$driver/Contents/Info.plist")"
+pkgbuild --root "$work/root" --identifier cn.local.phonemic.driver.install \
+    --version "$version" --install-location / "$work/PhoneMic-driver.pkg"

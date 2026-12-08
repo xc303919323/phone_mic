@@ -2424,13 +2424,14 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phone-mic"
-version = "2.0.0-alpha.9"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "btleplug",
  "cpal",
  "crossbeam-queue",
+ "dbus",
  "eframe",
  "flate2",
  "futures",
@@ -2442,6 +2443,7 @@ dependencies = [
  "sys-locale",
  "tokio",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -3286,6 +3288,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]

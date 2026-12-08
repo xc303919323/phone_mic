@@ -29,12 +29,14 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioRecordingConfiguration;
 import android.media.MediaRecorder;
+import android.net.Network;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 
 import java.nio.charset.StandardCharsets;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
@@ -42,6 +44,7 @@ import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -61,6 +64,7 @@ public final class PhoneMicService extends Service {
     private static final byte[] PAUSED = "PM3PAUSE".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_HEADER = {'P', 'M', 'V', '!', (byte) 0xff};
     private static final byte[] VIDEO_OFF = "PMVOFF".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] VIDEO_SWITCH = "PMVSW".getBytes(StandardCharsets.US_ASCII);
     private static final String CHANNEL = "phonemic_capture";
     private static final int NOTIFICATION_ID = 1;
     static final String START = "cn.local.phonemic.START";
@@ -90,6 +94,7 @@ public final class PhoneMicService extends Service {
 
     interface CameraControl {
         boolean select(boolean front);
+        boolean requestDirectWifiPermission();
     }
 
     final class LocalBinder extends Binder {
@@ -147,6 +152,7 @@ public final class PhoneMicService extends Service {
     void cameraReady(boolean front, int lenses) {
         Session current = session;
         if (current != null && current.client != null) {
+            current.cameraRunning = true;
             current.videoState = new byte[]{'P', 'M', 'V', ':', (byte) (front ? 'F' : 'R'), ':',
                     (byte) ('0' + lenses)};
             current.pump();
@@ -154,7 +160,22 @@ public final class PhoneMicService extends Service {
     }
 
     void cameraClosed() {
-        if (session != null) session.clearVideo();
+        if (session != null) {
+            session.cameraRunning = false;
+            session.closeDirect();
+            session.clearVideo(VIDEO_OFF);
+        }
+    }
+
+    void cameraSwitching() {
+        if (session != null) session.clearVideo(VIDEO_SWITCH);
+    }
+
+    void directPermissionResult() {
+        Session current = session;
+        if (current == null || current.directSSID == null) return;
+        if (DirectWifi.allowed(this)) current.joinDirect();
+        else current.directFailed();
     }
 
     @Override
@@ -284,6 +305,17 @@ public final class PhoneMicService extends Service {
         private long nextFragmentAt;
         private boolean videoWakeScheduled;
         private byte[] videoState;
+        private boolean cameraRunning;
+        private final DirectWifi direct = new DirectWifi(PhoneMicService.this, main);
+        private final DirectFragments directOffer = new DirectFragments();
+        private final DirectFragments directStream = new DirectFragments();
+        private int directToken = -1;
+        private String directSSID;
+        private String directPassword;
+        private Network directNetwork;
+        private Inet4Address directHost;
+        private byte[] directNotice;
+        private volatile LanPreview directVideo;
 
         private final AdvertiseCallback advertising = new AdvertiseCallback() {
             @Override
@@ -458,18 +490,112 @@ public final class PhoneMicService extends Service {
                     return false;
                 }
             }
-            if ("VSEL:A".equals(command) || "VSEL:W".equals(command) || "VSEL:B".equals(command)) {
+            if ("VSEL:A".equals(command) || "VSEL:W".equals(command)
+                    || "VSEL:D".equals(command) || "VSEL:B".equals(command)) {
                 videoSource = command.charAt(5);
                 videoPicture = null;
                 LanPreview lan = lanVideo;
                 if (lan != null) lan.clear();
+                if (videoSource == 'W' || videoSource == 'B') closeDirect();
+                LanPreview peer = directVideo;
+                if (peer != null) peer.clear();
                 nextFragmentAt = 0;
                 return true;
             }
             if ("VLENS:F".equals(command) || "VLENS:R".equals(command)) {
                 return cameraControl != null && cameraControl.select(command.endsWith("F"));
             }
+            if (bytes.length == 6 && command.startsWith("DEND")) {
+                if (directToken == DirectFragments.token(bytes)) closeDirect();
+                return true;
+            }
+            if (cameraRunning && bytes.length > 8 && bytes.length <= 20
+                    && (videoSource == 'A' || videoSource == 'D')) {
+                if (command.startsWith("DTMP")) {
+                    byte[] offer = directOffer.accept(bytes, 96);
+                    if (offer != null) prepareDirect(DirectFragments.token(bytes), offer);
+                    return true;
+                }
+                if (command.startsWith("DVID") && DirectFragments.token(bytes) == directToken
+                        && directNetwork != null && directHost != null) {
+                    byte[] stream = directStream.accept(bytes, 18);
+                    if (stream != null && stream.length == 18) {
+                        int port = (stream[0] & 255) * 256 + (stream[1] & 255);
+                        if (port == 0) return false;
+                        if (directVideo != null) directVideo.close();
+                        directVideo = new LanPreview(PhoneMicService.this,
+                                Arrays.copyOfRange(stream, 2, 18),
+                                Collections.singletonList(new InetSocketAddress(directHost, port)),
+                                directNetwork);
+                    }
+                    return true;
+                }
+            }
             return false;
+        }
+
+        private void prepareDirect(int token, byte[] offer) {
+            closeDirect();
+            directToken = token;
+            int length = offer[0] & 255;
+            if (length == 0 || length >= offer.length || !direct.supportsParallel()) {
+                directFailed();
+                return;
+            }
+            directSSID = new String(offer, 1, length, StandardCharsets.US_ASCII);
+            directPassword = new String(offer, length + 1, offer.length - length - 1, StandardCharsets.US_ASCII);
+            if (!directSSID.matches("DIRECT-PM-[0-9A-F]{8}") || !directPassword.matches("[0-9a-f]{32}")) {
+                directFailed();
+            } else if (DirectWifi.allowed(PhoneMicService.this)) {
+                joinDirect();
+            } else if (cameraControl == null || !cameraControl.requestDirectWifiPermission()) {
+                directFailed();
+            }
+        }
+
+        private void joinDirect() {
+            int token = directToken;
+            String ssid = directSSID;
+            String password = directPassword;
+            directSSID = null;
+            directPassword = null;
+            direct.join(ssid, password, new DirectWifi.Listener() {
+                @Override public void ready(Network network, Inet4Address host) {
+                    if (session != Session.this || directToken != token) return;
+                    directNetwork = network;
+                    directHost = host;
+                    byte[] packet = {'P','M','D','R', (byte) token, (byte) (token >>> 8), 0, 0, 0, 0};
+                    System.arraycopy(host.getAddress(), 0, packet, 6, 4);
+                    directNotice = packet;
+                    pump();
+                }
+
+                @Override public void unavailable() {
+                    if (session == Session.this && directToken == token) directFailed();
+                }
+            });
+        }
+
+        private void directFailed() {
+            int token = directToken;
+            closeDirect();
+            directNotice = new byte[]{'P','M','D','S', (byte) token, (byte) (token >>> 8)};
+            pump();
+        }
+
+        private void closeDirect() {
+            LanPreview previous = directVideo;
+            directVideo = null;
+            if (previous != null) previous.close();
+            direct.close();
+            directToken = -1;
+            directNetwork = null;
+            directHost = null;
+            directSSID = null;
+            directPassword = null;
+            directNotice = null;
+            directOffer.clear();
+            directStream.clear();
         }
 
         private int effectiveVideoBudget() {
@@ -477,14 +603,22 @@ public final class PhoneMicService extends Service {
         }
 
         private boolean cameraOverWifi() {
+            return cameraLan() != null;
+        }
+
+        private LanPreview cameraLan() {
+            char preferred = videoSource;
+            if (preferred == 'B' && effectiveVideoBudget() > 0) return null;
             LanPreview lan = lanVideo;
-            return lan != null && lan.ready() && (videoSource != 'B' || effectiveVideoBudget() == 0);
+            if (preferred != 'D' && lan != null && lan.ready()) return lan;
+            LanPreview peer = directVideo;
+            return (preferred == 'A' || preferred == 'D') && peer != null && peer.ready() ? peer : null;
         }
 
         private void videoFrame(byte[] picture, boolean wifi) {
-            if (sampleRate == 0 || wifi != cameraOverWifi()) return;
+            LanPreview lan = cameraLan();
+            if (sampleRate == 0 || wifi != (lan != null)) return;
             if (wifi) {
-                LanPreview lan = lanVideo;
                 if (lan != null) lan.frame(picture);
                 videoPicture = null;
             } else if (effectiveVideoBudget() > 0 && videoPicture == null && picture.length <= 16384) {
@@ -495,12 +629,14 @@ public final class PhoneMicService extends Service {
             }
         }
 
-        private void clearVideo() {
+        private void clearVideo(byte[] marker) {
             videoPicture = null;
             nextFragmentAt = 0;
             LanPreview lan = lanVideo;
             if (lan != null) lan.clear();
-            videoState = VIDEO_OFF;
+            LanPreview peer = directVideo;
+            if (peer != null) peer.clear();
+            videoState = marker;
             pump();
         }
 
@@ -616,6 +752,7 @@ public final class PhoneMicService extends Service {
             microphone = input;
             sampleRate = rate;
             submittedPackets = 0;
+            if (direct.supportsParallel()) directNotice = new byte[]{'P', 'M', 'D', 'C'};
             publish(Phase.LIVE, R.string.live_hint, null);
             queueState();
             int blockSize = 2 * (payload - PROBE.length);
@@ -707,6 +844,11 @@ public final class PhoneMicService extends Service {
                 else main.postDelayed(this::pump, 35);
                 return;
             }
+            if (directNotice != null) {
+                if (send(directNotice)) directNotice = null;
+                else main.postDelayed(this::pump, 35);
+                return;
+            }
             byte[] packet = microphone == null ? null : packets.pollFirst();
             if (packet != null) {
                 sendingAudio = send(packet);
@@ -781,6 +923,8 @@ public final class PhoneMicService extends Service {
         private void finishClient() {
             stopCapture();
             closeLan();
+            closeDirect();
+            cameraRunning = false;
             videoKey = null;
             videoAddresses.clear();
             videoBudget = 0;
@@ -817,6 +961,41 @@ public final class PhoneMicService extends Service {
             finishClient();
             advertiser.stopAdvertising(advertising);
             if (server != null) server.close();
+        }
+    }
+
+    private static final class DirectFragments {
+        private byte[] bytes;
+        private int received;
+        private int token;
+
+        static int token(byte[] packet) {
+            return (packet[4] & 255) | ((packet[5] & 255) << 8);
+        }
+
+        byte[] accept(byte[] packet, int maximum) {
+            int id = token(packet);
+            int offset = packet[6] & 255;
+            int length = packet[7] & 255;
+            int count = packet.length - 8;
+            if (length == 0 || length > maximum || offset + count > length) return null;
+            if (offset == 0) {
+                bytes = new byte[length];
+                token = id;
+                received = 0;
+            }
+            if (bytes == null || token != id || bytes.length != length || received != offset) return null;
+            System.arraycopy(packet, 8, bytes, offset, count);
+            received += count;
+            if (received != length) return null;
+            byte[] complete = bytes;
+            clear();
+            return complete;
+        }
+
+        void clear() {
+            bytes = null;
+            received = 0;
         }
     }
 }

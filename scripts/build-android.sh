@@ -51,7 +51,9 @@ if [ ! -f "$keystore" ]; then
     -dname "CN=Android Debug,O=Android,C=US"
   chmod 600 "$keystore"
 fi
+version="$(xmllint --xpath 'string(/*/@*[local-name()="versionName"])' mobile/android/AndroidManifest.xml)"
+package="PhoneMic-$version-Android.apk"
 "$tools/apksigner" sign --ks "$keystore" --ks-pass pass:android \
-  --out "$work/PhoneMic-Android.apk" "$work/aligned.apk"
-"$tools/apksigner" verify "$work/PhoneMic-Android.apk"
-mv "$work/PhoneMic-Android.apk" "$root/dist/PhoneMic-Android.apk"
+  --out "$work/$package" "$work/aligned.apk"
+"$tools/apksigner" verify "$work/$package"
+mv "$work/$package" "$root/dist/$package"

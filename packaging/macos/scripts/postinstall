@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+volume="${3%/}"
+applications="$volume/Applications"
+old="$applications/PhoneMic Preview.app"
+new="$applications/PhoneMic.app"
+
+# macOS 27 and later can migrate the old bundle during installation.
+if [ ! -d "$old" ] || [ -L "$old" ] || [ ! -d "$new" ] || [ -L "$new" ]; then
+    exit 0
+fi
+
+bundle_id() {
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null
+}
+
+if [ "$(bundle_id "$old")" != cn.local.phonemic.desktop ] ||
+   [ "$(bundle_id "$new")" != cn.local.phonemic.desktop ]; then
+    exit 0
+fi
+
+backups="$volume/Library/Application Support/PhoneMic/Previous Versions"
+/bin/mkdir -p "$backups"
+backup="$(/usr/bin/mktemp -d "$backups/PhoneMic.XXXXXXXX")"
+/bin/mv "$old" "$backup/"

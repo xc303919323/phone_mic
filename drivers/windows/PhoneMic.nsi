@@ -1,7 +1,13 @@
 Unicode true
 !include LogicLib.nsh
-Name "PhoneMic"
-OutFile "PhoneMic-Setup.exe"
+!define RELEASE_VERSION "v0.1"
+Name "PhoneMic ${RELEASE_VERSION}"
+OutFile "PhoneMic-${RELEASE_VERSION}-Windows-Setup.exe"
+VIProductVersion "0.1.0.0"
+VIAddVersionKey "ProductName" "PhoneMic"
+VIAddVersionKey "ProductVersion" "${RELEASE_VERSION}"
+VIAddVersionKey "FileDescription" "PhoneMic Setup"
+VIAddVersionKey "FileVersion" "${RELEASE_VERSION}"
 InstallDir "$PROGRAMFILES64\PhoneMic"
 RequestExecutionLevel admin
 

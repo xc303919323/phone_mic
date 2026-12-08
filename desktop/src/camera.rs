@@ -28,6 +28,7 @@ pub enum Preference {
     #[default]
     Auto,
     Wifi,
+    DirectWifi,
     Bluetooth,
 }
 
@@ -36,6 +37,7 @@ impl Preference {
         match self {
             Self::Auto => b"VSEL:A",
             Self::Wifi => b"VSEL:W",
+            Self::DirectWifi => b"VSEL:D",
             Self::Bluetooth => b"VSEL:B",
         }
     }
@@ -44,6 +46,7 @@ impl Preference {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Wifi,
+    DirectWifi,
     Bluetooth,
 }
 
@@ -51,7 +54,47 @@ impl Source {
     pub fn name(self) -> &'static str {
         match self {
             Self::Wifi => "Wi‑Fi",
+            Self::DirectWifi => "点对点 Wi‑Fi（蓝牙配对）",
             Self::Bluetooth => "蓝牙",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectStatus {
+    DesktopUnavailable,
+    PhoneUnavailable,
+    Ready,
+    Starting,
+    Joining,
+    AwaitingFrames,
+    Failed,
+}
+
+impl Default for DirectStatus {
+    fn default() -> Self {
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
+            Self::PhoneUnavailable
+        } else {
+            Self::DesktopUnavailable
+        }
+    }
+}
+
+impl DirectStatus {
+    pub fn can_select(self) -> bool {
+        !matches!(self, Self::DesktopUnavailable | Self::PhoneUnavailable)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DesktopUnavailable => "macOS 不支持此点对点 Wi‑Fi 模式",
+            Self::PhoneUnavailable => "此手机不支持并行点对点 Wi‑Fi",
+            Self::Ready => "点对点 Wi‑Fi 可尝试",
+            Self::Starting => "正在建立独立的 Wi‑Fi 链路",
+            Self::Joining => "等待手机加入直连网络",
+            Self::AwaitingFrames => "正在验证点对点视频通路",
+            Self::Failed => "点对点 Wi‑Fi 未建立",
         }
     }
 }
@@ -81,6 +124,8 @@ impl Lens {
 #[derive(Clone, Copy, Default)]
 pub struct Status {
     pub wifi: bool,
+    pub wifi_direct: bool,
+    pub direct: DirectStatus,
     pub bluetooth: bool,
     pub live: Option<Source>,
     pub lens: Option<Lens>,
@@ -91,6 +136,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct Inbox {
     state: Mutex<InboxState>,
+    pub recordings: crate::recording::Recorder,
 }
 
 #[derive(Default)]
@@ -109,9 +155,9 @@ impl Inbox {
         self.state.lock().unwrap().clear_picture();
     }
 
-    fn clear_wifi_picture(&self) {
+    fn clear_source_picture(&self, source: Source) {
         let mut state = self.state.lock().unwrap();
-        if state.status.live == Some(Source::Wifi) {
+        if state.status.live == Some(source) {
             state.clear_picture();
         }
     }
@@ -135,15 +181,27 @@ impl Inbox {
         self.state.lock().unwrap().status.bluetooth = enabled;
     }
 
-    fn set_wifi(&self, connected: bool) {
-        self.state.lock().unwrap().status.wifi = connected;
+    fn set_network(&self, source: Source, connected: bool) {
+        let mut state = self.state.lock().unwrap();
+        match source {
+            Source::Wifi => state.status.wifi = connected,
+            Source::DirectWifi => state.status.wifi_direct = connected,
+            Source::Bluetooth => return,
+        }
+        if !connected && state.status.live == Some(source) {
+            state.clear_picture();
+        }
+    }
+
+    pub fn set_direct(&self, status: DirectStatus) {
+        self.state.lock().unwrap().status.direct = status;
     }
 
     pub fn status(&self) -> Status {
         let state = self.state.lock().unwrap();
         let mut status = state.status;
         let expiry = match status.live {
-            Some(Source::Wifi) => Duration::from_secs(3),
+            Some(Source::Wifi | Source::DirectWifi) => Duration::from_secs(3),
             _ => Duration::from_secs(12),
         };
         if state.last_frame.is_some_and(|last| last.elapsed() > expiry) {
@@ -176,6 +234,7 @@ impl Inbox {
         };
         state.last_frame = Some(now);
         state.status.live = Some(source);
+        self.recordings.video(&picture);
         state.frame = Some(picture);
     }
 }
@@ -279,12 +338,21 @@ pub struct LanCamera {
     key: [u8; 16],
     task: JoinHandle<()>,
     inbox: Arc<Inbox>,
+    source: Source,
 }
 
 impl LanCamera {
     pub async fn open(inbox: Arc<Inbox>) -> Result<Self> {
+        Self::listen(inbox, Ipv4Addr::UNSPECIFIED, Source::Wifi).await
+    }
+
+    pub async fn open_direct(inbox: Arc<Inbox>, address: Ipv4Addr) -> Result<Self> {
+        Self::listen(inbox, address, Source::DirectWifi).await
+    }
+
+    async fn listen(inbox: Arc<Inbox>, address: Ipv4Addr, source: Source) -> Result<Self> {
         let key = random_key()?;
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+        let listener = TcpListener::bind(SocketAddrV4::new(address, 0)).await?;
         let port = listener.local_addr()?.port();
         let frames = Arc::clone(&inbox);
         let task = tokio::spawn(async move {
@@ -299,9 +367,9 @@ impl LanCamera {
                 else {
                     continue;
                 };
-                frames.set_wifi(true);
-                let _ = receive(socket, &cipher, prefix, &frames).await;
-                frames.set_wifi(false);
+                frames.set_network(source, true);
+                let _ = receive(socket, &cipher, prefix, source, &frames).await;
+                frames.set_network(source, false);
             }
         });
         Ok(Self {
@@ -309,17 +377,21 @@ impl LanCamera {
             key,
             task,
             inbox,
+            source,
         })
     }
 
-    pub fn offer(&self) -> Vec<Vec<u8>> {
+    pub fn offer(&self, direct_address: Option<Ipv4Addr>) -> Vec<Vec<u8>> {
         let mut addresses = Vec::new();
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
             for interface in interfaces {
                 let std::net::IpAddr::V4(ip) = interface.ip() else {
                     continue;
                 };
-                if (ip.is_private() || ip.is_link_local()) && !addresses.contains(&ip) {
+                if Some(ip) != direct_address
+                    && (ip.is_private() || ip.is_link_local())
+                    && !addresses.contains(&ip)
+                {
                     addresses.push(ip);
                 }
             }
@@ -341,12 +413,19 @@ impl LanCamera {
         packets.push(b"VDIAL".to_vec());
         packets
     }
+
+    pub fn direct_offer(&self) -> [u8; 18] {
+        let mut offer = [0; 18];
+        offer[..2].copy_from_slice(&self.port.to_be_bytes());
+        offer[2..].copy_from_slice(&self.key);
+        offer
+    }
 }
 
 impl Drop for LanCamera {
     fn drop(&mut self) {
         self.task.abort();
-        self.inbox.set_wifi(false);
+        self.inbox.set_network(self.source, false);
     }
 }
 
@@ -386,6 +465,7 @@ async fn receive(
     mut socket: TcpStream,
     cipher: &Aes128Gcm,
     prefix: [u8; 8],
+    source: Source,
     inbox: &Inbox,
 ) -> Result<()> {
     for sequence in 1..i32::MAX as u32 {
@@ -397,8 +477,8 @@ async fn receive(
         .context("局域网摄像头连接超时")??;
         match record.split_first() {
             Some((&0, [])) => {}
-            Some((&1, jpeg)) if !jpeg.is_empty() => inbox.publish(Source::Wifi, jpeg.to_vec()),
-            Some((&2, [])) => inbox.clear_wifi_picture(),
+            Some((&1, jpeg)) if !jpeg.is_empty() => inbox.publish(source, jpeg.to_vec()),
+            Some((&2, [])) => inbox.clear_source_picture(source),
             _ => bail!("无效的摄像头帧"),
         }
         timeout(
@@ -476,9 +556,22 @@ mod tests {
 
     #[tokio::test]
     async fn lan_authenticates_and_receives_color_landscape_frames() -> Result<()> {
+        verify_network_video(Source::Wifi).await
+    }
+
+    #[tokio::test]
+    async fn direct_video_has_its_own_source_and_clears_it_after_disconnect() -> Result<()> {
+        verify_network_video(Source::DirectWifi).await
+    }
+
+    async fn verify_network_video(source: Source) -> Result<()> {
         let inbox = Arc::new(Inbox::default());
         inbox.lens_ready(Lens::Front, 3);
-        let server = LanCamera::open(Arc::clone(&inbox)).await?;
+        let server = if source == Source::DirectWifi {
+            LanCamera::open_direct(Arc::clone(&inbox), Ipv4Addr::LOCALHOST).await?
+        } else {
+            LanCamera::open(Arc::clone(&inbox)).await?
+        };
         let cipher = Aes128Gcm::new(&server.key.into());
         let prefix = [12_u8; 8];
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).await?;
@@ -511,14 +604,17 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        assert!(inbox.status().wifi);
-        assert!(inbox.status().live == Some(Source::Wifi));
+        let state = inbox.status();
+        assert_eq!(state.wifi, source == Source::Wifi);
+        assert_eq!(state.wifi_direct, source == Source::DirectWifi);
+        assert!(state.live == Some(source));
         let decoded = decode(inbox.take_frame().unwrap()).unwrap();
         assert_eq!(decoded.dimensions(), (1280, 720));
         let [r, g, b, _] = decoded.get_pixel(300, 270).0;
         assert!(b > g && g > r);
         assert!(inbox.take_frame().is_none());
-        inbox.lens_closed();
+        drop(server);
+        assert!(!inbox.status().wifi && !inbox.status().wifi_direct);
         assert!(inbox.status().live.is_none());
         Ok(())
     }

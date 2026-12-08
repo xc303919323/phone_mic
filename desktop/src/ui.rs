@@ -1,4 +1,4 @@
-use super::{camera, gain, lang, sink, Capture, Command, Feedback, Levels, Peaks};
+use super::{camera, gain, lang, recording, sink, Capture, Command, Feedback, Levels, Peaks};
 use anyhow::Result;
 use btleplug::platform::{Adapter, Peripheral};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
@@ -52,6 +52,8 @@ struct PhoneMic {
     capture: Option<Capture>,
     changing_capture: bool,
     test_result: Option<OutputTest>,
+    recording_tasks: [Option<recording::Task>; 2],
+    last_recording: Option<std::result::Result<recording::Saved, String>>,
     busy: bool,
     stop: Option<oneshot::Sender<()>>,
     commands: Option<async_mpsc::Sender<Command>>,
@@ -112,6 +114,8 @@ pub fn run() -> Result<()> {
                 capture: None,
                 changing_capture: false,
                 test_result: None,
+                recording_tasks: [None, None],
+                last_recording: None,
                 busy: false,
                 stop: None,
                 commands: None,
@@ -235,6 +239,7 @@ impl eframe::App for PhoneMic {
                     self.commands = None;
                     self.changing_capture = false;
                     self.peaks = Peaks::default();
+                    self.camera.recordings.stop_all();
                     self.camera.clear();
                     self.preview = None;
                     self.pending_lens = None;
@@ -250,7 +255,6 @@ impl eframe::App for PhoneMic {
                     });
                 }
                 Notice::OutputTest(result) => {
-                    self.busy = false;
                     self.peaks = Peaks::default();
                     self.test_result = Some(match result {
                         Ok((frames, peak)) => OutputTest::Complete(frames, peak),
@@ -258,6 +262,23 @@ impl eframe::App for PhoneMic {
                     });
                 }
             }
+        }
+
+        for kind in [recording::Kind::Audio, recording::Kind::Video] {
+            let slot = &mut self.recording_tasks[kind.index()];
+            if slot.as_ref().is_some_and(|task| task.is_finished()) {
+                self.camera.recordings.stop(kind);
+                let result = slot
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| "录制意外中止。".to_owned())
+                    .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                self.last_recording = Some(result);
+            }
+        }
+        if self.recording_tasks.iter().any(Option::is_some) {
+            context.request_repaint_after(Duration::from_millis(100));
         }
 
         let video = self.camera.status();
@@ -331,6 +352,10 @@ impl eframe::App for PhoneMic {
                                         self.audio_card(ui);
                                     }
                                     ui.add_space(7.0);
+                                    if self.last_recording.is_some() {
+                                        self.recording_result(ui);
+                                        ui.add_space(7.0);
+                                    }
                                     self.details_card(ui, context, video);
                                     ui.add_space(24.0);
                                 },
@@ -579,6 +604,7 @@ impl PhoneMic {
                 self.code.retain(|digit| digit.is_ascii_digit());
             }
             let can_connect = !self.busy
+                && !matches!(self.test_result, Some(OutputTest::Playing))
                 && !self.phones.is_empty()
                 && self.code.len() == 6
                 && self.route.state.available();
@@ -663,6 +689,14 @@ impl PhoneMic {
                     self.gain.set_decibels(self.gain_db);
                 }
             });
+            if self.capture.is_some() {
+                ui.add_space(6.0);
+                self.recording_button(
+                    ui,
+                    recording::Kind::Audio,
+                    self.capture == Some(Capture::Live),
+                );
+            }
         });
     }
 
@@ -681,11 +715,15 @@ impl PhoneMic {
                             ui.label(RichText::new(language.text("摄像头信号源")).strong());
                             indicator(ui, if video.wifi { language.text("Wi‑Fi 可用") } else { language.text("Wi‑Fi 未连通") }, video.wifi);
                             indicator(ui, if video.bluetooth { language.text("蓝牙可用") } else { language.text("蓝牙带宽不足") }, video.bluetooth);
+                            if video.wifi_direct {
+                                indicator(ui, language.text("点对点 Wi‑Fi 可用"), true);
+                            }
                         });
                         ui.horizontal_wrapped(|ui| {
                             let sources = [
                                 (camera::Preference::Auto, language.text("自动"), true),
                                 (camera::Preference::Wifi, "Wi‑Fi", video.wifi),
+                                (camera::Preference::DirectWifi, language.text("点对点 Wi‑Fi"), video.direct.can_select()),
                                 (camera::Preference::Bluetooth, language.text("蓝牙"), video.bluetooth),
                             ];
                             if let Some(source) = segmented(ui, Some(self.video_source), &sources) {
@@ -707,13 +745,11 @@ impl PhoneMic {
                                 }
                             }
                         });
-                        ui.label(RichText::new(if video.wifi {
-                            language.text("当前 Wi‑Fi 已通过验证。")
-                        } else {
-                            language.text("将手机和电脑连接到同一个 Wi‑Fi 后刷新。")
-                        }).size(13.0).color(colors.muted));
-                        if !video.wifi {
-                            ui.label(RichText::new(language.text("若同一 Wi‑Fi 仍未连通，可让电脑连接手机热点。")).size(13.0).color(colors.muted));
+                        if let Some(source) = video.live {
+                            ui.label(RichText::new(language.text(source.name())).size(13.0).color(colors.muted));
+                        }
+                        if !video.wifi_direct {
+                            ui.label(RichText::new(language.text(video.direct.label())).size(13.0).color(colors.muted));
                         }
                         ui.add_space(5.0);
                         ui.separator();
@@ -737,13 +773,15 @@ impl PhoneMic {
                         if action(ui, language.text("重新检测音频设备"), ButtonStyle::Secondary, true).clicked() {
                             self.route = sink::probe();
                         }
-                        if action(ui, language.text("测试虚拟输入"), ButtonStyle::Secondary, !self.busy && self.route.state.available()).clicked() {
+                        if action(ui, language.text("测试虚拟输入"), ButtonStyle::Secondary, !self.busy
+                            && !matches!(self.test_result, Some(OutputTest::Playing))
+                            && self.route.state.available()).clicked() {
                             self.test_output(context);
                         }
                         if action(ui, language.text("复制诊断"), ButtonStyle::Secondary, true).clicked() {
                             context.copy_text(format!(
                                 "PhoneMic {} ({}/{})\n{}\n{}\n系统默认输入：{}\n{}\n{}\n输出增益：+{:.0} dB\n摄像头：{}\n{}",
-                                env!("CARGO_PKG_VERSION"),
+                                super::release_version(),
                                 std::env::consts::OS,
                                 std::env::consts::ARCH,
                                 self.status,
@@ -881,6 +919,11 @@ impl PhoneMic {
                         }
                     }
                 }
+                self.recording_button(
+                    ui,
+                    recording::Kind::Video,
+                    video.live.is_some() && self.preview.is_some(),
+                );
                 if video.live == Some(camera::Source::Bluetooth) {
                     ui.label(
                         RichText::new(language.text("蓝牙预览 · 720p 走 Wi‑Fi"))
@@ -895,6 +938,81 @@ impl PhoneMic {
                         .color(colors.amber_text)
                         .size(13.0),
                 );
+            }
+        });
+    }
+
+    fn recording_button(&mut self, ui: &mut egui::Ui, kind: recording::Kind, available: bool) {
+        let active = self.camera.recordings.active(kind);
+        let saving = !active && self.recording_tasks[kind.index()].is_some();
+        let label = if saving {
+            "正在保存…"
+        } else {
+            match (kind, active) {
+                (recording::Kind::Audio, false) => "录制音频",
+                (recording::Kind::Audio, true) => "停止录音",
+                (recording::Kind::Video, false) => "录制视频",
+                (recording::Kind::Video, true) => "停止录像",
+            }
+        };
+        let style = if active {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        };
+        if action(
+            ui,
+            self.language.text(label),
+            style,
+            !saving && (active || available),
+        )
+        .clicked()
+        {
+            if active {
+                self.camera.recordings.stop(kind);
+            } else {
+                match self.camera.recordings.start(kind) {
+                    Ok(task) => {
+                        self.last_recording = None;
+                        self.recording_tasks[kind.index()] = Some(task);
+                    }
+                    Err(error) => self.last_recording = Some(Err(format!("{error:#}"))),
+                }
+            }
+        }
+    }
+
+    fn recording_result(&self, ui: &mut egui::Ui) {
+        let Some(result) = &self.last_recording else {
+            return;
+        };
+        card(ui, |ui| match result {
+            Ok(saved) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.language.text("录制已保存"));
+                    if let Some(name) = saved.path.file_name() {
+                        ui.label(name.to_string_lossy());
+                    }
+                    if action(
+                        ui,
+                        self.language.text("打开文件夹"),
+                        ButtonStyle::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        recording::show_folder(&saved.path);
+                    }
+                });
+                if saved.skipped > 0 {
+                    ui.label(
+                        self.language
+                            .text("磁盘写入跟不上，录制缺少部分画面或声音。"),
+                    );
+                }
+            }
+            Err(error) => {
+                ui.label(self.language.message(error));
             }
         });
     }
@@ -914,7 +1032,12 @@ impl PhoneMic {
         let adapter = self.adapter.clone();
         thread::spawn(move || {
             let result = runtime.block_on(async {
-                let adapter = adapter.get_or_try_init(super::system_adapter).await?;
+                let adapter = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    adapter.get_or_try_init(super::system_adapter),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("系统蓝牙未响应，请重新搜索。"))??;
                 super::discover(adapter).await
             });
             let _ = sender.send(Notice::Phones(result));
@@ -984,7 +1107,6 @@ impl PhoneMic {
     }
 
     fn test_output(&mut self, context: &egui::Context) {
-        self.busy = true;
         self.test_result = Some(OutputTest::Playing);
         let runtime = self.runtime.clone();
         let sender = self.sender.clone();
@@ -997,6 +1119,15 @@ impl PhoneMic {
             let _ = sender.send(Notice::OutputTest(result));
             repaint.request_repaint();
         });
+    }
+}
+
+impl Drop for PhoneMic {
+    fn drop(&mut self) {
+        self.camera.recordings.stop_all();
+        for task in self.recording_tasks.iter_mut().filter_map(Option::take) {
+            let _ = task.join();
+        }
     }
 }
 

@@ -9,9 +9,14 @@ if [ -x "$PWD/.toolchain/cargo/bin/cargo" ]; then
 fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.build/rust}"
 export MACOSX_DEPLOYMENT_TARGET=13.0
-work="${PHONEMIC_MAC_WORK_DIR:-$PWD/.build/phonemic-installer}"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' packaging/macos/Info.plist)"
+package="PhoneMic-v${version%.0}-macOS.pkg"
+build_dir="${PHONEMIC_MAC_WORK_DIR:-$PWD/.build/phonemic-installer}"
+mkdir -p "$build_dir" dist
+work="$(mktemp -d "$build_dir/build.XXXXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
 root="$work/root"
-app="$root/Applications/PhoneMic Preview.app"
+app="$root/Applications/PhoneMic.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 drivers/macos/build-driver.sh
@@ -47,9 +52,12 @@ path = Path(sys.argv[1])
 components = plistlib.loads(path.read_bytes())
 for bundle in components:
     bundle["BundleIsRelocatable"] = False
+    if bundle["RootRelativeBundlePath"] == "Applications/PhoneMic.app":
+        bundle["BundlePreviousNames"] = ["PhoneMic Preview.app"]
 path.write_bytes(plistlib.dumps(components))
 PY
 pkgbuild --root "$root" --component-plist "$work/components.plist" \
-    --identifier cn.local.phonemic.preview --version 2.0.0.10 --install-location / \
-    "$work/PhoneMic-macOS-Preview.pkg"
-mv "$work/PhoneMic-macOS-Preview.pkg" dist/PhoneMic-macOS-Preview.pkg
+    --scripts packaging/macos/scripts \
+    --identifier cn.local.phonemic.install --version "$version" --install-location / \
+    "$work/$package"
+mv "$work/$package" "dist/$package"

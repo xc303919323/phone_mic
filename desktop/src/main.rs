@@ -1,7 +1,9 @@
 mod camera;
 mod codec;
+mod direct;
 mod gain;
 mod lang;
+mod recording;
 mod sink;
 mod ui;
 
@@ -107,8 +109,17 @@ fn dbfs(peak: f32) -> String {
     }
 }
 
+fn release_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!("v{}", version.strip_suffix(".0").unwrap_or(version))
+}
+
 fn main() -> Result<()> {
     if let Some(command) = std::env::args().nth(1) {
+        if command == "--version" {
+            println!("PhoneMic {}", release_version());
+            return Ok(());
+        }
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -132,7 +143,7 @@ async fn terminal(command: &str) -> Result<()> {
         return Ok(());
     }
     if command != "scan" && command != "connect" {
-        bail!("用法：phone-mic [scan | connect | status | test-output]");
+        bail!("用法：phone-mic [--version | scan | connect | status | test-output]");
     }
     println!("请在手机上打开 PhoneMic，然后开始广播。正在查找附近的手机…");
     let phones = scan().await?;
@@ -273,18 +284,22 @@ fn read_line(prompt: &str) -> Result<String> {
 }
 
 async fn discover(adapter: &Adapter) -> Result<Vec<(String, Peripheral)>> {
-    adapter
-        .start_scan(ScanFilter {
+    let started = timeout(
+        Duration::from_secs(5),
+        adapter.start_scan(ScanFilter {
             services: vec![SERVICE],
-        })
-        .await?;
-    sleep(Duration::from_secs(5)).await;
-    let candidates = adapter.peripherals().await;
-    adapter.stop_scan().await?;
-
-    let mut phones = Vec::new();
-    for phone in candidates? {
-        if let Some(properties) = phone.properties().await? {
+        }),
+    )
+    .await
+    .context("蓝牙搜索超时，请重新搜索。");
+    let found = async {
+        started??;
+        sleep(Duration::from_secs(5)).await;
+        let mut phones = Vec::new();
+        for phone in adapter.peripherals().await? {
+            let Some(properties) = phone.properties().await? else {
+                continue;
+            };
             if properties.services.contains(&SERVICE) {
                 phones.push((
                     properties.local_name.unwrap_or_else(|| "手机麦克风".into()),
@@ -292,7 +307,12 @@ async fn discover(adapter: &Adapter) -> Result<Vec<(String, Peripheral)>> {
                 ));
             }
         }
-    }
+        Ok::<_, anyhow::Error>(phones)
+    };
+    let result = timeout(Duration::from_secs(10), found).await;
+    let stopped = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
+    let mut phones = result.context("读取附近的手机超时，请重新搜索。")??;
+    stopped.context("蓝牙扫描未能结束，请重新搜索。")??;
     phones.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(phones)
 }
@@ -398,6 +418,7 @@ async fn stream(
     .await
     .context("等待手机开启麦克风超时")?
     .context("手机无法开启麦克风。请查看手机状态。")?;
+    camera.recordings.set_sample_rate(source_rate);
     report(Feedback::Stage("手机麦克风已开启，正在等待第一批音频…"));
     let mut capture = Capture::Live;
     report(Feedback::Capture(capture));
@@ -412,8 +433,12 @@ async fn stream(
         (0, 0)
     };
     let lan = camera::LanCamera::open(Arc::clone(&camera)).await.ok();
-    let refresh_camera = || refresh_camera(phone, control, lan.as_ref(), budget, paused_budget);
-    let mut refresh = Some(Box::pin(refresh_camera()));
+    let mut direct = direct::Link::new(Arc::clone(&camera));
+    let mut wifi_offer = lan.as_ref().map_or_else(Vec::new, |lan| lan.offer(None));
+    let refresh_camera = |offer| refresh_camera(phone, control, offer, budget, paused_budget);
+    let mut refresh = Some(Box::pin(refresh_camera(wifi_offer.clone())));
+    let mut refresh_requested = false;
+    let mut checked_wifi = Instant::now();
     camera.enable_bluetooth(budget > 0);
     let mut fragments = camera::Fragments::default();
 
@@ -452,6 +477,7 @@ async fn stream(
                     }
                     Command::CameraSource(preference) => {
                         if camera_command(phone, control, preference.command()).await {
+                            direct.select(preference);
                             camera.clear_picture();
                         } else {
                             report(Feedback::CameraError("手机未切换摄像头通路。"));
@@ -463,9 +489,8 @@ async fn stream(
                         }
                     }
                     Command::RefreshSources => {
-                        if refresh.is_none() {
-                            refresh = Some(Box::pin(refresh_camera()));
-                        }
+                        refresh_requested = true;
+                        direct.retry();
                     }
                 }
             }
@@ -479,6 +504,20 @@ async fn stream(
                 if capture == Capture::Paused && last_ping.elapsed() >= Duration::from_secs(3) {
                     last_ping = Instant::now();
                     let _ = timeout(Duration::from_secs(2), phone.write(control, b"PING", WriteType::WithResponse)).await;
+                }
+                if refresh.is_none() {
+                    direct.poll(phone, control).await;
+                    if !direct.negotiating()
+                        && (refresh_requested || checked_wifi.elapsed() >= Duration::from_secs(3))
+                    {
+                        checked_wifi = Instant::now();
+                        let offer = lan.as_ref().map_or_else(Vec::new, |lan| lan.offer(direct.excluded_address()));
+                        if refresh_requested || offer != wifi_offer {
+                            refresh_requested = false;
+                            wifi_offer = offer;
+                            refresh = Some(Box::pin(refresh_camera(wifi_offer.clone())));
+                        }
+                    }
                 }
                 if levels.packets == 0 {
                     continue;
@@ -506,6 +545,9 @@ async fn stream(
                 if item.uuid != AUDIO {
                     continue;
                 }
+                if direct.notification(&item.value).await {
+                    continue;
+                }
                 if item.value.starts_with(camera::BLE_PREFIX) {
                     if let Some(jpeg) = fragments.accept(&item.value) {
                         camera.publish(camera::Source::Bluetooth, jpeg);
@@ -515,6 +557,12 @@ async fn stream(
                 if item.value == b"PMVOFF" {
                     fragments = camera::Fragments::default();
                     camera.lens_closed();
+                    camera.recordings.stop(recording::Kind::Video);
+                    continue;
+                }
+                if item.value == b"PMVSW" {
+                    fragments = camera::Fragments::default();
+                    camera.clear_picture();
                     continue;
                 }
                 if let [b'P', b'M', b'V', b':', facing @ (b'F' | b'R'), b':', lenses @ b'1'..=b'3'] = item.value.as_slice() {
@@ -547,14 +595,22 @@ async fn stream(
                     continue;
                 }
                 let multiplier = gain.multiplier();
+                let mut recording = camera.recordings.wants_audio().then(Vec::new);
                 let Some(sequence) = codec::decode(&item.value, |pcm| {
                     let level = f32::from(pcm) / 32768.0;
                     levels.samples += 1;
                     input_peak = input_peak.max(level.abs());
-                    samples.force_push(gain::amplify(level, multiplier));
+                    let output = gain::amplify(level, multiplier);
+                    samples.force_push(output);
+                    if let Some(pcm) = &mut recording {
+                        pcm.push((output * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                    }
                 }) else {
                     continue;
                 };
+                if let Some(pcm) = recording {
+                    camera.recordings.audio(pcm);
+                }
                 if let Some(next) = expected {
                     let gap = sequence.wrapping_sub(next);
                     if gap < 0x8000 {
@@ -575,7 +631,7 @@ async fn stream(
 async fn refresh_camera(
     phone: &Peripheral,
     control: &btleplug::api::Characteristic,
-    lan: Option<&camera::LanCamera>,
+    offer: Vec<Vec<u8>>,
     budget: u32,
     paused_budget: u32,
 ) {
@@ -583,11 +639,9 @@ async fn refresh_camera(
     if !camera_command(phone, control, budget.as_bytes()).await {
         return;
     }
-    if let Some(lan) = lan {
-        for offer in lan.offer() {
-            if !camera_command(phone, control, &offer).await {
-                break;
-            }
+    for packet in offer {
+        if !camera_command(phone, control, &packet).await {
+            break;
         }
     }
 }
