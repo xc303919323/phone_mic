@@ -18,12 +18,9 @@ use tokio::{
 };
 
 pub const MAX_JPEG: usize = 512 * 1024;
-const MAX_BLE_JPEG: usize = 32 * 1024;
 const MIN_WIDTH: u32 = 640;
 const MIN_HEIGHT: u32 = 360;
 const MAX_DIMENSION: u32 = 1280;
-const FRAGMENT_HEADER: usize = 11;
-pub const BLE_PREFIX: &[u8] = b"PMV!\xff";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Preference {
@@ -31,7 +28,6 @@ pub enum Preference {
     Auto,
     Wifi,
     DirectWifi,
-    Bluetooth,
 }
 
 impl Preference {
@@ -40,7 +36,6 @@ impl Preference {
             Self::Auto => b"VSEL:A",
             Self::Wifi => b"VSEL:W",
             Self::DirectWifi => b"VSEL:D",
-            Self::Bluetooth => b"VSEL:B",
         }
     }
 }
@@ -49,7 +44,6 @@ impl Preference {
 pub enum Source {
     Wifi,
     DirectWifi,
-    Bluetooth,
 }
 
 impl Source {
@@ -57,7 +51,6 @@ impl Source {
         match self {
             Self::Wifi => "Wi‑Fi",
             Self::DirectWifi => "点对点 Wi‑Fi（蓝牙配对）",
-            Self::Bluetooth => "蓝牙",
         }
     }
 }
@@ -128,11 +121,20 @@ pub struct Status {
     pub wifi: bool,
     pub wifi_direct: bool,
     pub direct: DirectStatus,
-    pub bluetooth: bool,
     pub live: Option<Source>,
     pub lens: Option<Lens>,
     pub lenses: u8,
     pub fps: Option<f32>,
+}
+
+impl Status {
+    pub fn wifi_ready(self, preference: Preference) -> bool {
+        match preference {
+            Preference::Auto => self.wifi || self.wifi_direct,
+            Preference::Wifi => self.wifi,
+            Preference::DirectWifi => self.wifi_direct,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -179,16 +181,11 @@ impl Inbox {
         state.clear_picture();
     }
 
-    pub fn enable_bluetooth(&self, enabled: bool) {
-        self.state.lock().unwrap().status.bluetooth = enabled;
-    }
-
     fn set_network(&self, source: Source, connected: bool) {
         let mut state = self.state.lock().unwrap();
         match source {
             Source::Wifi => state.status.wifi = connected,
             Source::DirectWifi => state.status.wifi_direct = connected,
-            Source::Bluetooth => return,
         }
         if !connected && state.status.live == Some(source) {
             state.clear_picture();
@@ -202,11 +199,10 @@ impl Inbox {
     pub fn status(&self) -> Status {
         let state = self.state.lock().unwrap();
         let mut status = state.status;
-        let expiry = match status.live {
-            Some(Source::Wifi | Source::DirectWifi) => Duration::from_secs(3),
-            _ => Duration::from_secs(12),
-        };
-        if state.last_frame.is_some_and(|last| last.elapsed() > expiry) {
+        if state
+            .last_frame
+            .is_some_and(|last| last.elapsed() > Duration::from_secs(3))
+        {
             status.live = None;
             status.fps = None;
         }
@@ -217,7 +213,7 @@ impl Inbox {
         self.state.lock().unwrap().frame.take()
     }
 
-    pub fn publish(&self, source: Source, picture: Vec<u8>) {
+    fn publish(&self, source: Source, picture: Vec<u8>) {
         let Ok((width, height)) =
             image::ImageReader::with_format(Cursor::new(&picture), image::ImageFormat::Jpeg)
                 .into_dimensions()
@@ -270,38 +266,6 @@ pub fn decode(picture: Vec<u8>) -> Option<image::RgbaImage> {
     limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().ok().map(image::DynamicImage::into_rgba8)
-}
-
-#[derive(Default)]
-pub struct Fragments {
-    id: u16,
-    total: usize,
-    bytes: Vec<u8>,
-}
-
-impl Fragments {
-    pub fn accept(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        if packet.len() <= FRAGMENT_HEADER || !packet.starts_with(BLE_PREFIX) {
-            return None;
-        }
-        let id = u16::from_le_bytes([packet[5], packet[6]]);
-        let offset = usize::from(u16::from_le_bytes([packet[7], packet[8]]));
-        let total = usize::from(u16::from_le_bytes([packet[9], packet[10]]));
-        let data = &packet[FRAGMENT_HEADER..];
-        if total == 0 || total > MAX_BLE_JPEG || offset + data.len() > total {
-            return None;
-        }
-        if offset == 0 {
-            self.id = id;
-            self.total = total;
-            self.bytes.clear();
-        }
-        if self.id != id || self.total != total || self.bytes.len() != offset {
-            return None;
-        }
-        self.bytes.extend_from_slice(data);
-        (self.bytes.len() == total).then(|| std::mem::take(&mut self.bytes))
-    }
 }
 
 pub struct LanCamera {
@@ -499,17 +463,6 @@ async fn read_record(
 mod tests {
     use super::*;
 
-    fn fragment(offset: u16, total: u16, data: &[u8]) -> Vec<u8> {
-        [
-            BLE_PREFIX,
-            &1_u16.to_le_bytes(),
-            &offset.to_le_bytes(),
-            &total.to_le_bytes(),
-            data,
-        ]
-        .concat()
-    }
-
     fn color_frame(width: u32, height: u32) -> Vec<u8> {
         let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([70, 50, 200]));
         let mut jpeg = Vec::new();
@@ -520,29 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_preview_reassembles_a_360p_color_frame() {
-        let inbox = Inbox::default();
-        inbox.lens_ready(Lens::Front, 3);
-        let mut fragments = Fragments::default();
-        let frame = color_frame(640, 360);
-        for (index, chunk) in frame.chunks(233).enumerate() {
-            let packet = fragment((index * 233) as u16, frame.len() as u16, chunk);
-            if let Some(picture) = fragments.accept(&packet) {
-                inbox.publish(Source::Bluetooth, picture);
-            }
-        }
-        assert!(inbox.status().live == Some(Source::Bluetooth));
-        let picture = decode(inbox.take_frame().unwrap()).unwrap();
-        assert_eq!(picture.dimensions(), (640, 360));
-        let [r, g, b, _] = picture.get_pixel(320, 180).0;
-        assert!(b > r && r > g);
+    fn camera_requires_a_ready_wifi_route_for_the_selected_source() {
+        let mut status = Status::default();
+        assert!(!status.wifi_ready(Preference::Auto));
+        status.wifi = true;
+        assert!(status.wifi_ready(Preference::Auto));
+        assert!(!status.wifi_ready(Preference::DirectWifi));
+        status.wifi = false;
+        status.wifi_direct = true;
+        assert!(status.wifi_ready(Preference::Auto));
+        assert!(status.wifi_ready(Preference::DirectWifi));
+        assert!(!status.wifi_ready(Preference::Wifi));
     }
 
     #[test]
     fn camera_discards_frames_below_360p() {
         let inbox = Inbox::default();
         inbox.lens_ready(Lens::Front, 3);
-        inbox.publish(Source::Bluetooth, color_frame(640, 359));
+        inbox.publish(Source::DirectWifi, color_frame(640, 359));
         inbox.publish(Source::Wifi, color_frame(320, 180));
         assert!(inbox.status().live.is_none());
         assert!(inbox.take_frame().is_none());
@@ -611,16 +559,5 @@ mod tests {
         assert!(!inbox.status().wifi && !inbox.status().wifi_direct);
         assert!(inbox.status().live.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn reassembles_only_contiguous_camera_packets() {
-        let mut fragments = Fragments::default();
-        assert_eq!(fragments.accept(&fragment(2, 4, b"cd")), None);
-        assert_eq!(fragments.accept(&fragment(0, 4, b"ab")), None);
-        assert_eq!(
-            fragments.accept(&fragment(2, 4, b"cd")),
-            Some(b"abcd".to_vec())
-        );
     }
 }

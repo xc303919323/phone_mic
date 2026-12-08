@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="cn.local.phonemic"
-    android:versionCode="22"
+    android:versionCode="23"
     android:versionName="v0.1">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="true" />

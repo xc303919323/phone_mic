@@ -2,6 +2,7 @@ package cn.local.phonemic;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -13,6 +14,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
@@ -31,6 +33,7 @@ final class LanPreview implements AutoCloseable {
     private final List<InetSocketAddress> addresses;
     private final ConnectivityManager networks;
     private final Network directNetwork;
+    private final Runnable routeChanged;
     private final Object pending = new Object();
     private final Thread worker;
     private byte[] next;
@@ -39,25 +42,28 @@ final class LanPreview implements AutoCloseable {
     private volatile boolean ready;
     private volatile Socket socket;
 
-    LanPreview(Context context, byte[] key, List<InetSocketAddress> addresses) {
-        this(context, key, addresses, null);
-    }
-
-    LanPreview(Context context, byte[] key, List<InetSocketAddress> addresses, Network directNetwork) {
+    LanPreview(Context context, byte[] key, List<InetSocketAddress> addresses, Network directNetwork, Runnable routeChanged) {
         this.key = new SecretKeySpec(key, "AES");
         this.addresses = addresses;
         networks = context.getSystemService(ConnectivityManager.class);
         this.directNetwork = directNetwork;
+        this.routeChanged = routeChanged;
         worker = new Thread(this::run, "PhoneMic LAN camera");
         worker.start();
     }
 
     boolean ready() {
-        return ready;
+        return ready && !closed;
+    }
+
+    private void setReady(boolean value) {
+        if (ready == value) return;
+        ready = value;
+        routeChanged.run();
     }
 
     void frame(byte[] jpeg) {
-        if (!ready || jpeg.length > MAX_FRAME_BYTES) return;
+        if (!ready() || jpeg.length > MAX_FRAME_BYTES) return;
         synchronized (pending) {
             next = jpeg;
             pending.notifyAll();
@@ -88,6 +94,21 @@ final class LanPreview implements AutoCloseable {
         return null;
     }
 
+    @SuppressWarnings("deprecation")
+    private boolean usesNonWifiNetwork(InetAddress source) {
+        if (networks == null) return false;
+        for (Network network : networks.getAllNetworks()) {
+            NetworkCapabilities capabilities = networks.getNetworkCapabilities(network);
+            if (capabilities == null || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+            LinkProperties link = networks.getLinkProperties(network);
+            if (link == null) continue;
+            for (LinkAddress address : link.getLinkAddresses()) {
+                if (address.getAddress().equals(source)) return true;
+            }
+        }
+        return false;
+    }
+
     private void run() {
         while (!closed) {
             for (InetSocketAddress address : addresses) {
@@ -98,13 +119,15 @@ final class LanPreview implements AutoCloseable {
                     Network wifi = directNetwork == null ? wifiFor(address) : directNetwork;
                     if (wifi != null) wifi.bindSocket(connection);
                     connection.connect(address, 850);
+                    // The phone's hotspot may not appear as an upstream Network.
+                    if (wifi == null && usesNonWifiNetwork(connection.getLocalAddress())) continue;
                     connection.setSoTimeout(2000);
                     connection.setTcpNoDelay(true);
                     transfer(connection);
                 } catch (IOException | GeneralSecurityException error) {
                     android.util.Log.d("PhoneMic", "LAN camera connection ended");
                 } finally {
-                    ready = false;
+                    setReady(false);
                     synchronized (pending) {
                         next = null;
                         cleared = false;
@@ -127,7 +150,7 @@ final class LanPreview implements AutoCloseable {
         output.write(prefix);
         writeRecord(output, prefix, 0, new byte[]{0});
         readAck(input, prefix, -1);
-        ready = true;
+        setReady(true);
         long heartbeat = SystemClock.elapsedRealtime();
         for (int sequence = 1; sequence < Integer.MAX_VALUE && !closed;) {
             byte[] jpeg = null;

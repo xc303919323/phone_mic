@@ -120,7 +120,7 @@ pub struct Link {
     stage: Stage,
     preference: Preference,
     phone_supported: bool,
-    camera_opened: Option<Instant>,
+    camera_requested: bool,
     token: u16,
     writes: VecDeque<Vec<u8>>,
     host: Option<Host>,
@@ -135,7 +135,7 @@ impl Link {
             stage: Stage::Idle,
             preference: Preference::Auto,
             phone_supported: false,
-            camera_opened: None,
+            camera_requested: false,
             token: 0,
             writes: VecDeque::new(),
             host: None,
@@ -152,13 +152,16 @@ impl Link {
     pub fn retry(&mut self) {
         if matches!(self.stage, Stage::Failed) {
             self.stage = Stage::Idle;
-            self.camera_opened = Some(Instant::now());
             self.inbox.set_direct(DirectStatus::Ready);
         }
     }
 
     pub fn negotiating(&self) -> bool {
         matches!(self.stage, Stage::Starting(..) | Stage::Joining(..)) || !self.writes.is_empty()
+    }
+
+    pub fn camera_closed(&mut self) {
+        self.camera_requested = false;
     }
 
     pub fn excluded_address(&self) -> Option<Ipv4Addr> {
@@ -191,21 +194,12 @@ impl Link {
             return;
         }
         let status = self.inbox.status();
-        let wanted = if status.lens.is_some() {
-            let opened = self.camera_opened.get_or_insert_with(Instant::now);
-            match self.preference {
-                Preference::Auto => {
-                    !status.wifi
-                        && (self.host.is_some() || opened.elapsed() >= Duration::from_secs(5))
-                }
+        let wanted = (self.camera_requested || status.lens.is_some())
+            && match self.preference {
+                Preference::Auto => !status.wifi,
                 Preference::DirectWifi => true,
-                _ => false,
-            }
-        } else {
-            self.retry();
-            self.camera_opened = None;
-            false
-        };
+                Preference::Wifi => false,
+            };
         if !wanted && self.host.is_some() {
             self.stop(false);
         }
@@ -268,6 +262,11 @@ impl Link {
     }
 
     pub async fn notification(&mut self, bytes: &[u8]) -> bool {
+        if bytes == b"PMVREQ" {
+            self.camera_requested = true;
+            self.retry();
+            return true;
+        }
         if bytes == b"PMDC" {
             if !self.phone_supported && cfg!(any(target_os = "windows", target_os = "linux")) {
                 self.phone_supported = true;

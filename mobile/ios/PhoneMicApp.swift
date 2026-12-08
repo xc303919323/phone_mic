@@ -88,21 +88,24 @@ struct PhoneMicApp: App {
                     if phone.connected && phone.lenses > 0 {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(language.text("摄像头")).font(.title3.bold())
-                            Text(language.text(phone.cameraStatus)).foregroundStyle(.secondary)
-                            HStack {
-                                Button(language.text(phone.cameraActive ? "关闭摄像头" : "开启摄像头")) {
-                                    if phone.cameraActive { phone.closeCamera() }
-                                    else { phone.openCamera() }
-                                }
-                                if phone.cameraActive && phone.lenses == 3 {
-                                    Button(language.text(phone.frontCamera ? "切到后置" : "切到前置")) {
-                                        _ = phone.selectCamera(front: !phone.frontCamera)
+                            Text(language.text(phone.wifiAvailable ? phone.cameraStatus : "摄像头需要 Wi‑Fi 连接。"))
+                                .foregroundStyle(.secondary)
+                            if phone.wifiAvailable {
+                                HStack {
+                                    Button(language.text(phone.cameraActive ? "关闭摄像头" : "开启摄像头")) {
+                                        if phone.cameraActive { phone.closeCamera() }
+                                        else { phone.openCamera() }
                                     }
-                                    .disabled(phone.cameraSwitching)
+                                    if phone.cameraActive && phone.lenses == 3 {
+                                        Button(language.text(phone.frontCamera ? "切到后置" : "切到前置")) {
+                                            _ = phone.selectCamera(front: !phone.frontCamera)
+                                        }
+                                        .disabled(phone.cameraSwitching)
+                                    }
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.large)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(20)
@@ -144,8 +147,6 @@ private struct Startup {
 
 private struct MediaSettings {
     let rate: Int
-    let liveVideo: Int
-    let pausedVideo: Int
 
     init?(_ value: String) {
         guard value.hasPrefix("FMT:"), value.utf8.count <= 19 else { return nil }
@@ -154,8 +155,6 @@ private struct MediaSettings {
               let live = Int(fields[1]), let paused = Int(fields[2]),
               0 <= live, live <= paused, paused <= 8000 else { return nil }
         self.rate = rate
-        liveVideo = live
-        pausedVideo = paused
     }
 }
 
@@ -187,18 +186,10 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
     private var cameraID: UUID?
     private var lan: LanVideoClient?
     private var lanID: UUID?
-    private var wifiAvailable = false
+    @Published private(set) var wifiAvailable = false
     private var videoKey: Data?
     private var videoAddresses = [(String, UInt16)]()
-    private var prefersBluetooth = false
-    private var liveBudget = 0
-    private var pausedBudget = 0
     private var videoState: Data?
-    private var videoPicture: Data?
-    private var videoOffset = 0
-    private var videoID: UInt16 = 0
-    private var nextFragment = 0.0
-    private var fragmentScheduled = false
     @Published private(set) var active = false
     @Published private(set) var connected = false
     @Published private(set) var paused = false
@@ -457,16 +448,11 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         } else {
             sendCaptureState()
         }
-        updateVideoRoute()
     }
 
     private func applySettings(_ settings: MediaSettings) {
         audioRate = settings.rate
         capture?.selectRate(settings.rate)
-        liveBudget = settings.liveVideo
-        pausedBudget = settings.pausedVideo
-        if videoBudget == 0 { videoPicture = nil }
-        updateVideoRoute()
     }
 
     func toggleCapture() { _ = setPaused(!paused) }
@@ -484,7 +470,6 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             paused = true
             status = "麦克风已暂停，连接保持。"
             sendCaptureState()
-            updateVideoRoute()
             return true
         }
         do {
@@ -523,17 +508,20 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             }
             return
         }
-        sendVideoFragment(bluetooth, audio: audio, client: client)
     }
 
     func openCamera() {
         guard connected, lenses > 0, cameraID == nil else { return }
+        guard wifiAvailable else {
+            cameraStatus = "摄像头需要 Wi‑Fi 连接。"
+            return
+        }
         let token = UUID()
         cameraID = token
         cameraStatus = "正在开启摄像头…"
         AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
             DispatchQueue.main.async {
-                guard let self = self, self.cameraID == token, self.connected,
+                guard let self = self, self.cameraID == token, self.connected, self.wifiAvailable,
                       UIApplication.shared.applicationState != .background else { return }
                 guard allowed else {
                     self.cameraID = nil
@@ -547,20 +535,9 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
 
     private func startCamera(_ token: UUID) {
         let front = self.frontCamera && lenses & 1 != 0 || lenses & 2 == 0
-        let created = PhoneCamera(deliver: { [weak self] picture, route in
-            guard let self = self, self.cameraID == token, !self.cameraSwitching,
-                  route == self.videoRoute else { return }
-            switch route {
-            case .wifi:
-                self.lan?.frame(picture)
-            case .bluetooth:
-                self.videoPicture = picture
-                self.videoOffset = 0
-                self.videoID &+= 1
-                self.updateVideoRoute()
-                self.flush()
-            case .waiting: break
-            }
+        let created = PhoneCamera(deliver: { [weak self] picture in
+            guard let self = self, self.cameraID == token, !self.cameraSwitching, self.wifiAvailable else { return }
+            self.lan?.frame(picture)
         }, ready: { [weak self] front in
             guard let self = self, self.cameraID == token else { return }
             self.frontCamera = front
@@ -578,24 +555,23 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         cameraSwitching = true
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         updateCameraOrientation()
-        updateVideoRoute()
         created.select(front: front)
     }
 
     func closeCamera() {
         cameraID = nil
+        cameraStatus = "在电脑端查看手机画面。"
         guard let previous = camera else { return }
         camera = nil
         cameraActive = false
         cameraSwitching = false
-        cameraStatus = "在电脑端查看手机画面。"
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
         previous.stop()
         clearPicture()
     }
 
     func selectCamera(front: Bool) -> Bool {
-        guard let camera = camera, !cameraSwitching, lenses & (front ? 1 : 2) != 0 else {
+        guard wifiAvailable, let camera = camera, !cameraSwitching, lenses & (front ? 1 : 2) != 0 else {
             return false
         }
         if front == frontCamera { return true }
@@ -617,33 +593,22 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         }
     }
 
-    private var videoBudget: Int { paused ? pausedBudget : liveBudget }
-
-    private var videoRoute: VideoRoute {
-        if wifiAvailable && (!prefersBluetooth || videoBudget == 0) { return .wifi }
-        return videoBudget > 0 && videoPicture == nil ? .bluetooth(videoBudget) : .waiting
-    }
-
-    private func updateVideoRoute() {
-        if videoRoute == .wifi { videoPicture = nil }
-        camera?.setRoute(videoRoute)
+    private func updateWifiAvailability(_ available: Bool) {
+        wifiAvailable = available
+        if !available { closeCamera() }
     }
 
     private func clearPicture() {
-        videoPicture = nil
-        nextFragment = 0
         lan?.clear()
         videoState = Data("PMVOFF".utf8)
         flush()
-        updateVideoRoute()
     }
 
     private func closeLan() {
         lanID = nil
         lan?.close()
         lan = nil
-        wifiAvailable = false
-        updateVideoRoute()
+        updateWifiAvailability(false)
     }
 
     private func videoCommand(_ bytes: Data, value: String) -> Bool {
@@ -670,55 +635,15 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             lanID = token
             lan = LanVideoClient(secret: key, addresses: videoAddresses) { [weak self] ready in
                 guard let self = self, self.lanID == token else { return }
-                self.wifiAvailable = ready
-                self.updateVideoRoute()
+                self.updateWifiAvailability(ready)
             }
             return true
         }
         switch value {
         case "VLENS:F": return selectCamera(front: true)
         case "VLENS:R": return selectCamera(front: false)
-        case "VSEL:A", "VSEL:W", "VSEL:B":
-            prefersBluetooth = value == "VSEL:B"
-            videoPicture = nil
-            nextFragment = 0
-            lan?.clear()
-            updateVideoRoute()
-            return true
+        case "VSEL:A", "VSEL:W": return true
         default: return false
-        }
-    }
-
-    private func sendVideoFragment(_ bluetooth: CBPeripheralManager, audio: CBMutableCharacteristic,
-                                   client: CBCentral) {
-        guard let picture = videoPicture, !picture.isEmpty, picture.count <= PhoneCamera.maxBluetoothFrameBytes,
-              videoBudget > 0, payload > 11 else { return }
-        let remaining = nextFragment - ProcessInfo.processInfo.systemUptime
-        if remaining > 0 {
-            if !fragmentScheduled {
-                fragmentScheduled = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
-                    self?.fragmentScheduled = false
-                    self?.flush()
-                }
-            }
-            return
-        }
-        let end = min(picture.count, videoOffset + payload - 11)
-        var packet = Data([0x50, 0x4d, 0x56, 0x21, 0xff])
-        for number in [videoID, UInt16(videoOffset), UInt16(picture.count)] {
-            packet.append(UInt8(truncatingIfNeeded: number))
-            packet.append(UInt8(number >> 8))
-        }
-        packet.append(picture[videoOffset..<end])
-        guard bluetooth.updateValue(packet, for: audio, onSubscribedCentrals: [client]) else { return }
-        videoOffset = end
-        nextFragment = ProcessInfo.processInfo.systemUptime + Double(packet.count) / Double(videoBudget)
-        if end == picture.count {
-            videoPicture = nil
-            updateVideoRoute()
-        } else {
-            sendVideoFragment(bluetooth, audio: audio, client: client)
         }
     }
 
@@ -736,9 +661,6 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         closeLan()
         videoKey = nil
         videoAddresses.removeAll()
-        liveBudget = 0
-        pausedBudget = 0
-        prefersBluetooth = false
         videoState = nil
         probeAttempt = nil
         lease = nil

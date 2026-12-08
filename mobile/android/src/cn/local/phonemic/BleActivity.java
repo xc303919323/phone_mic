@@ -66,15 +66,20 @@ public final class BleActivity extends Activity {
                 }
 
                 @Override public boolean requestDirectWifiPermission() {
-                    if (camera == null || Build.VERSION.SDK_INT < 31) return false;
+                    if (isFinishing() || Build.VERSION.SDK_INT < 31) return false;
                     String[] permissions = Build.VERSION.SDK_INT >= 33
                             ? new String[]{DirectWifi.permission()}
                             : new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION};
                     requestPermissions(permissions, 3);
                     return true;
                 }
+
+                @Override public void onCameraRouteChanged() {
+                    updateCameraRoute();
+                }
             });
             service.observe(listener);
+            updateCameraRoute();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -185,7 +190,10 @@ public final class BleActivity extends Activity {
         cameraAction.setMinHeight(dp(44));
         cameraAction.setOnClickListener(view -> {
             if (camera != null) stopCamera();
-            else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            else if (service == null || !service.cameraWifiReady()) {
+                if (service != null) service.requestCameraWifi();
+                cameraStatus.setText(getString(R.string.camera_wifi_required));
+            } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, 2);
             } else startCamera();
         });
@@ -327,28 +335,35 @@ public final class BleActivity extends Activity {
     private void startCamera() {
         PhoneMicService connected = service;
         if (connected == null || camera != null || cameraPanel.getVisibility() != View.VISIBLE) return;
+        if (!connected.cameraWifiReady()) {
+            cameraStatus.setText(getString(R.string.camera_wifi_required));
+            return;
+        }
         cameraSwitching = true;
         cameraStatus.setText(getString(R.string.camera_opening));
         cameraAction.setText(getString(R.string.camera_close));
         camera = new CameraFeed(this, getWindowManager().getDefaultDisplay(), cameraFront,
-                connected::cameraBandwidth, new CameraFeed.Observer() {
+                connected::cameraWifiReady, new CameraFeed.Observer() {
             @Override public void ready(CameraFeed source, boolean front) {
                 runOnUiThread(() -> {
                     if (camera != source || service != connected) return;
+                    if (!connected.hasCameraWifi()) {
+                        updateCameraRoute();
+                        return;
+                    }
                     cameraFront = front;
                     cameraSwitching = false;
-                    cameraStatus.setText(front ? getString(R.string.camera_front) : getString(R.string.camera_rear));
-                    cameraSwitch.setText(front ? getString(R.string.camera_switch_rear) : getString(R.string.camera_switch_front));
-                    cameraSwitch.setEnabled(true);
+                    cameraSwitch.setText(front ? R.string.camera_switch_rear : R.string.camera_switch_front);
                     cameraSwitch.setVisibility(lenses == (CameraFeed.FRONT | CameraFeed.REAR) ? View.VISIBLE : View.GONE);
                     connected.cameraReady(front, lenses);
+                    updateCameraRoute();
                 });
             }
 
-            @Override public void frame(CameraFeed source, byte[] picture, boolean wifi) {
+            @Override public void frame(CameraFeed source, byte[] picture) {
                 runOnUiThread(() -> {
                     if (camera == source && service == connected && !cameraSwitching) {
-                        connected.cameraFrame(picture, wifi);
+                        connected.cameraFrame(picture);
                     }
                 });
             }
@@ -364,7 +379,8 @@ public final class BleActivity extends Activity {
     }
 
     private boolean selectLens(boolean front) {
-        if (camera == null || cameraSwitching || (lenses & (front ? CameraFeed.FRONT : CameraFeed.REAR)) == 0) {
+        if (camera == null || service == null || !service.cameraWifiReady() || cameraSwitching
+                || (lenses & (front ? CameraFeed.FRONT : CameraFeed.REAR)) == 0) {
             return false;
         }
         if (cameraFront == front) return true;
@@ -379,13 +395,27 @@ public final class BleActivity extends Activity {
     private void stopCamera() {
         CameraFeed previous = camera;
         camera = null;
+        if (service != null) service.cameraClosed();
         if (previous == null) return;
         previous.close();
-        if (service != null) service.cameraClosed();
         cameraSwitching = false;
         cameraSwitch.setVisibility(View.GONE);
         cameraAction.setText(getString(R.string.camera_open));
         cameraStatus.setText(getString(R.string.camera_hint));
+    }
+
+    private void updateCameraRoute() {
+        if (cameraStatus == null) return;
+        if (camera != null && (service == null || !service.hasCameraWifi())) stopCamera();
+        boolean ready = service != null && service.cameraWifiReady();
+        cameraSwitch.setEnabled(ready && !cameraSwitching);
+        if (!ready) {
+            cameraStatus.setText(R.string.camera_wifi_required);
+        } else if (camera == null) {
+            cameraStatus.setText(R.string.camera_hint);
+        } else if (!cameraSwitching) {
+            cameraStatus.setText(cameraFront ? R.string.camera_front : R.string.camera_rear);
+        }
     }
 
     private int dp(int value) {

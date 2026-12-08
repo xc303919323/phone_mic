@@ -5,25 +5,16 @@ import Foundation
 import ImageIO
 import Network
 
-enum VideoRoute: Equatable {
-    case waiting
-    case wifi
-    case bluetooth(Int)
-}
-
 final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    static let maxBluetoothFrameBytes = 32 * 1024
-
     private let queue = DispatchQueue(label: "PhoneMic.camera")
     private let encoder = CIContext()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
-    private let deliver: (Data, VideoRoute) -> Void
+    private let deliver: (Data) -> Void
     private let ready: (Bool) -> Void
     private let onError: () -> Void
     private var session: AVCaptureSession?
     private var output: AVCaptureVideoDataOutput?
     private var stopped = false
-    private var route: VideoRoute = .waiting
     private var orientation = AVCaptureVideoOrientation.portrait
     private var nextFrame = 0.0
 
@@ -36,7 +27,7 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: front ? .front : .back)
     }
 
-    init(deliver: @escaping (Data, VideoRoute) -> Void, ready: @escaping (Bool) -> Void,
+    init(deliver: @escaping (Data) -> Void, ready: @escaping (Bool) -> Void,
          onError: @escaping () -> Void) {
         self.deliver = deliver
         self.ready = ready
@@ -79,15 +70,6 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         }
     }
 
-    func setRoute(_ route: VideoRoute) {
-        queue.async {
-            if self.route != route {
-                self.nextFrame = 0
-                self.route = route
-            }
-        }
-    }
-
     func setOrientation(_ orientation: AVCaptureVideoOrientation) {
         queue.async {
             self.orientation = orientation
@@ -113,25 +95,14 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         let now = ProcessInfo.processInfo.systemUptime
-        let route = self.route
-        let interval = route == .wifi ? 1.0 / 24.0 : 0.5
-        guard !stopped, output === self.output, route != .waiting, now >= nextFrame,
+        let interval = 1.0 / 24.0
+        guard !stopped, output === self.output, now >= nextFrame,
               let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
         nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval
         let image = CIImage(cvPixelBuffer: pixels)
-        let picture: Data?
-        switch route {
-        case .waiting: return
-        case .wifi:
-            picture = jpeg(resize(image, width: 1280, height: 720),
-                           qualities: [0.80, 0.65], limit: LanVideoClient.maxFrameBytes)
-        case .bluetooth(let budget):
-            let limit = min(Self.maxBluetoothFrameBytes, budget * 6)
-            picture = jpeg(resize(image, width: 640, height: 360),
-                           qualities: [0.55, 0.35, 0.22, 0.12], limit: limit)
-        }
-        if let picture = picture {
-            DispatchQueue.main.async { self.deliver(picture, route) }
+        if let picture = jpeg(resize(image, width: 1280, height: 720),
+                              qualities: [0.80, 0.65], limit: LanVideoClient.maxFrameBytes) {
+            DispatchQueue.main.async { self.deliver(picture) }
         }
     }
 
@@ -217,8 +188,9 @@ final class LanVideoClient {
         attempt += 1
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        let socket = NWConnection(host: NWEndpoint.Host(host), port: port,
-                                  using: NWParameters(tls: nil, tcp: tcp))
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        parameters.requiredInterfaceType = .wifi
+        let socket = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
         connection = socket
         socket.stateUpdateHandler = { [weak self, weak socket] phase in
             guard let self = self, let socket = socket, self.connection === socket else { return }

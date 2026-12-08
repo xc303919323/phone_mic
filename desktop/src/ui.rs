@@ -63,6 +63,9 @@ struct PhoneMic {
     refreshing: Option<Instant>,
     capture: Option<Capture>,
     changing_capture: bool,
+    monitoring: bool,
+    changing_monitor: bool,
+    monitor_error: Option<&'static str>,
     test_result: Option<OutputTest>,
     recording_tasks: [Option<recording::Task>; 2],
     last_recording: Option<std::result::Result<recording::Saved, String>>,
@@ -127,6 +130,9 @@ pub fn run() -> Result<()> {
                 refreshing: None,
                 capture: None,
                 changing_capture: false,
+                monitoring: false,
+                changing_monitor: false,
+                monitor_error: None,
                 test_result: None,
                 recording_tasks: [None, None],
                 last_recording: None,
@@ -226,6 +232,9 @@ impl eframe::App for PhoneMic {
                 Notice::Connection(Feedback::Reconnecting) => {
                     self.capture = None;
                     self.changing_capture = false;
+                    self.monitoring = false;
+                    self.changing_monitor = false;
+                    self.monitor_error = None;
                     self.preview = None;
                     self.pending_lens = None;
                     self.peaks = Peaks::default();
@@ -250,6 +259,11 @@ impl eframe::App for PhoneMic {
                     self.status = message.into();
                     self.changing_capture = false;
                 }
+                Notice::Connection(Feedback::Monitor(result)) => {
+                    self.changing_monitor = false;
+                    self.monitoring = result.unwrap_or(false);
+                    self.monitor_error = result.err();
+                }
                 Notice::Connection(Feedback::CameraError(message)) => {
                     self.pending_lens = None;
                     self.camera_note = Some(message);
@@ -261,6 +275,9 @@ impl eframe::App for PhoneMic {
                     self.capture = None;
                     self.commands = None;
                     self.changing_capture = false;
+                    self.monitoring = false;
+                    self.changing_monitor = false;
+                    self.monitor_error = None;
                     self.peaks = Peaks::default();
                     self.camera.recordings.stop_all();
                     self.camera.clear();
@@ -721,11 +738,38 @@ impl PhoneMic {
             });
             if self.capture.is_some() {
                 ui.add_space(6.0);
-                self.recording_button(
-                    ui,
-                    recording::Kind::Audio,
-                    self.capture == Some(Capture::Live),
-                );
+                let live = self.capture == Some(Capture::Live);
+                ui.horizontal_wrapped(|ui| {
+                    self.recording_button(ui, recording::Kind::Audio, live);
+                    let (label, style) = if self.monitoring {
+                        ("停止监听", ButtonStyle::Soft)
+                    } else {
+                        ("输出调试", ButtonStyle::Secondary)
+                    };
+                    if action(
+                        ui,
+                        language.text(label),
+                        style,
+                        live && !self.changing_monitor,
+                    )
+                    .on_hover_text(language.text("在电脑扬声器或耳机中监听手机麦克风"))
+                    .clicked()
+                    {
+                        if let Some(commands) = &self.commands {
+                            self.changing_monitor = commands
+                                .try_send(Command::Monitor(!self.monitoring))
+                                .is_ok();
+                            self.monitor_error = None;
+                        }
+                    }
+                });
+                if let Some(message) = self.monitor_error {
+                    ui.label(
+                        RichText::new(language.text(message))
+                            .color(colors.amber_text)
+                            .size(13.0),
+                    );
+                }
             }
         });
     }
@@ -744,7 +788,6 @@ impl PhoneMic {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(language.text("摄像头信号源")).strong());
                             indicator(ui, if video.wifi { language.text("Wi‑Fi 可用") } else { language.text("Wi‑Fi 未连通") }, video.wifi);
-                            indicator(ui, if video.bluetooth { language.text("蓝牙可用") } else { language.text("蓝牙带宽不足") }, video.bluetooth);
                             if video.wifi_direct {
                                 indicator(ui, language.text("点对点 Wi‑Fi 可用"), true);
                             }
@@ -754,7 +797,6 @@ impl PhoneMic {
                                 (camera::Preference::Auto, language.text("自动"), true),
                                 (camera::Preference::Wifi, "Wi‑Fi", video.wifi),
                                 (camera::Preference::DirectWifi, language.text("点对点 Wi‑Fi"), video.direct.can_select()),
-                                (camera::Preference::Bluetooth, language.text("蓝牙"), video.bluetooth),
                             ];
                             if let Some(source) = segmented(ui, Some(self.video_source), &sources) {
                                 if let Some(commands) = &self.commands {
@@ -861,6 +903,7 @@ impl PhoneMic {
     fn camera_card(&mut self, ui: &mut egui::Ui, video: camera::Status) {
         let language = self.language;
         let colors = palette(ui);
+        let wifi_ready = video.wifi_ready(self.video_source);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(language.text("摄像头")).size(19.0).strong());
@@ -891,7 +934,7 @@ impl PhoneMic {
             if let Some(texture) = self
                 .preview
                 .as_ref()
-                .filter(|_| self.pending_lens.is_none())
+                .filter(|_| wifi_ready && self.pending_lens.is_none())
             {
                 let size = texture.size_vec2();
                 let width = (size.y * 16.0 / (size.x * 9.0)).min(1.0);
@@ -905,14 +948,12 @@ impl PhoneMic {
                         .corner_radius(14),
                 );
             } else {
-                let label = if self.pending_lens.is_some() {
+                let label = if !wifi_ready {
+                    language.text("摄像头需要 Wi‑Fi 连接")
+                } else if self.pending_lens.is_some() {
                     language.text("正在切换镜头…")
                 } else if video.lens.is_some() {
-                    if !video.wifi && !video.wifi_direct && !video.bluetooth {
-                        language.text("蓝牙带宽不足以传送 360p")
-                    } else {
-                        language.text("正在接收画面…")
-                    }
+                    language.text("正在接收画面…")
                 } else {
                     language.text("请在手机端开启摄像头")
                 };
@@ -931,7 +972,7 @@ impl PhoneMic {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let enabled = video.lens.is_some() && self.pending_lens.is_none();
+                let enabled = wifi_ready && video.lens.is_some() && self.pending_lens.is_none();
                 let lenses = [
                     (
                         camera::Lens::Front,
@@ -956,15 +997,8 @@ impl PhoneMic {
                 self.recording_button(
                     ui,
                     recording::Kind::Video,
-                    video.live.is_some() && self.preview.is_some(),
+                    wifi_ready && video.live.is_some() && self.preview.is_some(),
                 );
-                if video.live == Some(camera::Source::Bluetooth) {
-                    ui.label(
-                        RichText::new(language.text("蓝牙画面更新较慢"))
-                            .size(12.0)
-                            .color(colors.muted),
-                    );
-                }
             });
             if let Some(message) = self.camera_note {
                 ui.label(

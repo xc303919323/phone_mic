@@ -103,6 +103,10 @@ mod system {
         _stream: cpal::Stream,
     }
 
+    pub struct Monitor {
+        _stream: cpal::Stream,
+    }
+
     fn is_phone_mic(device: &cpal::Device) -> bool {
         device.name().is_ok_and(|name| {
             name == OUTPUT_NAME || (cfg!(target_os = "windows") && name.ends_with(" (PhoneMic)"))
@@ -143,23 +147,44 @@ mod system {
                 .output_devices()?
                 .find(is_phone_mic)
                 .context("找不到 PhoneMic 虚拟音频设备。请安装包含系统音频驱动的本机安装包。")?;
-            let supported = device.default_output_config()?;
-            let config = supported.config();
-            let stream = match supported.sample_format() {
-                cpal::SampleFormat::F32 => {
-                    output::<f32>(&device, config, samples, meter, source_rate)?
-                }
-                cpal::SampleFormat::I16 => {
-                    output::<i16>(&device, config, samples, meter, source_rate)?
-                }
-                cpal::SampleFormat::U16 => {
-                    output::<u16>(&device, config, samples, meter, source_rate)?
-                }
-                other => bail!("PhoneMic 输出格式不受支持：{other:?}"),
-            };
-            stream.play()?;
-            Ok(Self { _stream: stream })
+            Ok(Self {
+                _stream: start_playback(&device, samples, meter, source_rate)?,
+            })
         }
+    }
+
+    impl Monitor {
+        pub fn start(samples: Samples, meter: Arc<OutputMeter>, source_rate: u32) -> Result<Self> {
+            let device = cpal::default_host()
+                .default_output_device()
+                .context("未找到系统声音输出设备。")?;
+            if is_phone_mic(&device) {
+                bail!("请将系统声音输出切换到扬声器或耳机。");
+            }
+            Ok(Self {
+                _stream: start_playback(&device, samples, meter, source_rate)?,
+            })
+        }
+    }
+
+    fn start_playback(
+        device: &cpal::Device,
+        samples: Samples,
+        meter: Arc<OutputMeter>,
+        rate: u32,
+    ) -> Result<cpal::Stream> {
+        let supported = device.default_output_config()?;
+        let config = supported.config();
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => output::<f32>(device, config, samples, meter, rate)?,
+            cpal::SampleFormat::I16 => output::<i16>(device, config, samples, meter, rate)?,
+            cpal::SampleFormat::U16 => output::<u16>(device, config, samples, meter, rate)?,
+            cpal::SampleFormat::I32 => output::<i32>(device, config, samples, meter, rate)?,
+            cpal::SampleFormat::F64 => output::<f64>(device, config, samples, meter, rate)?,
+            other => bail!("PhoneMic 输出格式不受支持：{other:?}"),
+        };
+        stream.play()?;
+        Ok(stream)
     }
 
     fn output<T>(
@@ -233,4 +258,4 @@ mod system {
 #[path = "sink_linux.rs"]
 mod system;
 
-pub use system::{probe, VirtualMic};
+pub use system::{probe, Monitor, VirtualMic};

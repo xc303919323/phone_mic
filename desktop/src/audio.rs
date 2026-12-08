@@ -1,23 +1,17 @@
 use crate::codec::{self, Packet, PCM_RATE};
 use tokio::time::{Duration, Instant};
 
-const MIN_VIDEO_BYTES_PER_SECOND: u32 = 1024;
 const PROBE_PACKETS: u8 = 8;
 const INITIAL_RATE_WITHOUT_PROBE: u16 = 6000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub rate: u16,
-    pub live_video: u32,
-    pub paused_video: u32,
 }
 
 impl Settings {
     pub fn command(self) -> String {
-        format!(
-            "FMT:{}:{}:{}",
-            self.rate, self.live_video, self.paused_video
-        )
+        format!("FMT:{}:0:0", self.rate)
     }
 }
 
@@ -56,25 +50,7 @@ impl Link {
         } else {
             INITIAL_RATE_WITHOUT_PROBE
         };
-        self.settings(rate)
-    }
-
-    fn settings(&self, rate: u16) -> Settings {
-        let live = (self.bytes_per_second * 0.90 - codec::bytes_per_second(rate, self.maximum))
-            .clamp(0.0, 4000.0) as u32;
-        let paused = (self.bytes_per_second * 0.84).min(8000.0) as u32;
-        let budget = |bytes| {
-            if self.maximum >= 40 && bytes >= MIN_VIDEO_BYTES_PER_SECOND {
-                bytes
-            } else {
-                0
-            }
-        };
-        Settings {
-            rate,
-            live_video: budget(live.min(paused)),
-            paused_video: budget(paused),
-        }
+        Settings { rate }
     }
 
     pub fn record_delivery(
@@ -111,9 +87,7 @@ impl Link {
         let next_rate = (average.round() as u16).clamp(codec::MIN_RATE, rate);
         self.bytes_per_second =
             codec::bytes_per_second(rate, self.maximum) * average / f64::from(rate);
-        let mut next = self.settings(next_rate);
-        next.live_video = 0;
-        Some(next)
+        Some(Settings { rate: next_rate })
     }
 
     pub fn record_probe(&mut self, bytes_per_second: f64, current_rate: u16) -> Settings {
@@ -130,7 +104,7 @@ impl Link {
         } else {
             current_rate
         };
-        self.settings(rate)
+        Settings { rate }
     }
 
     pub fn reset_delivery(&mut self) {
@@ -214,7 +188,7 @@ mod tests {
         assert!(link.record_delivery(current, 5900, second, 12).is_none());
         let lower = link.record_delivery(current, 6100, second, 12).unwrap();
         assert_eq!(lower.rate, 6000);
-        assert_eq!(lower.live_video, 0);
+        assert_eq!(lower.command(), "FMT:6000:0:0");
         link.reset_delivery();
         assert!(link.record_delivery(6000, 3800, second, 3).is_none());
         let weaker = link.record_delivery(6000, 3846, second, 3).unwrap();

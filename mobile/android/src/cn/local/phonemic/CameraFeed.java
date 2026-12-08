@@ -26,29 +26,24 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.function.IntSupplier;
+import java.util.function.BooleanSupplier;
 
 final class CameraFeed implements AutoCloseable {
     interface Observer {
         void ready(CameraFeed source, boolean front);
-        void frame(CameraFeed source, byte[] picture, boolean wifi);
+        void frame(CameraFeed source, byte[] picture);
         void failed(CameraFeed source, int message);
     }
 
     static final int FRONT = 1;
     static final int REAR = 2;
-    static final int WIFI = -1;
-    static final int MAX_BLE_FRAME_BYTES = 32 * 1024;
     private static final int WIDTH = 1280;
     private static final int HEIGHT = 720;
-    private static final int BLE_WIDTH = 640;
-    private static final int BLE_HEIGHT = 360;
     private static final int[] WIFI_JPEG_QUALITIES = {80, 65};
-    private static final int[] BLE_JPEG_QUALITIES = {55, 35, 22, 12};
 
     private final CameraManager manager;
     private final Display display;
-    private final IntSupplier bandwidth;
+    private final BooleanSupplier wifiReady;
     private final Observer observer;
     private final HandlerThread thread = new HandlerThread("PhoneMic camera");
     private final Handler handler;
@@ -64,13 +59,12 @@ final class CameraFeed implements AutoCloseable {
     private boolean wantsFront;
     private boolean front;
     private int sensorAngle;
-    private int lastBandwidth;
     private long nextFrame;
 
-    CameraFeed(Context context, Display display, boolean front, IntSupplier bandwidth, Observer observer) {
+    CameraFeed(Context context, Display display, boolean front, BooleanSupplier wifiReady, Observer observer) {
         manager = context.getSystemService(CameraManager.class);
         this.display = display;
-        this.bandwidth = bandwidth;
+        this.wifiReady = wifiReady;
         this.observer = observer;
         wantsFront = front;
         thread.start();
@@ -209,28 +203,23 @@ final class CameraFeed implements AutoCloseable {
     private void imageReady(ImageReader source) {
         if (closed || source != reader) return;
         try (Image image = source.acquireLatestImage()) {
-            if (image == null) return;
-            int available = bandwidth.getAsInt();
-            boolean wifi = available == WIFI;
-            if (available == 0) return;
+            if (image == null || !wifiReady.getAsBoolean()) return;
             long now = SystemClock.elapsedRealtime();
-            int interval = wifi ? 41 : 500;
-            if (available != lastBandwidth || now - nextFrame > interval) nextFrame = now;
+            int interval = 41;
+            if (now - nextFrame > interval) nextFrame = now;
             if (now < nextFrame) return;
             nextFrame += interval;
-            lastBandwidth = available;
             int turns = ((sensorAngle / 90) + display.getRotation() * (front ? 1 : -1) + 4) % 4;
-            int limit = wifi ? LanPreview.MAX_FRAME_BYTES : Math.min(MAX_BLE_FRAME_BYTES, available * 6);
-            byte[] picture = jpegFrame(image, turns, wifi, limit);
-            if (picture != null) observer.frame(this, picture, wifi);
+            byte[] picture = jpegFrame(image, turns);
+            if (picture != null) observer.frame(this, picture);
         } catch (RuntimeException error) {
             if (!closed) fail(R.string.camera_frame_failed);
         }
     }
 
-    private byte[] jpegFrame(Image image, int turns, boolean wifi, int limit) {
-        int width = wifi ? WIDTH : BLE_WIDTH;
-        int height = wifi ? HEIGHT : BLE_HEIGHT;
+    private byte[] jpegFrame(Image image, int turns) {
+        int width = WIDTH;
+        int height = HEIGHT;
         Image.Plane[] planes = image.getPlanes();
         Rect crop = image.getCropRect();
         new Crop(crop, turns, width, height).sample(planes[0], nv21, 0, 1);
@@ -239,10 +228,10 @@ final class CameraFeed implements AutoCloseable {
         chroma.sample(planes[1], nv21, width * height + 1, 2);
         YuvImage landscape = new YuvImage(nv21, ImageFormat.NV21, width, height, null);
         Rect frame = new Rect(0, 0, width, height);
-        for (int quality : wifi ? WIFI_JPEG_QUALITIES : BLE_JPEG_QUALITIES) {
+        for (int quality : WIFI_JPEG_QUALITIES) {
             encoded.reset();
             if (!landscape.compressToJpeg(frame, quality, encoded)) return null;
-            if (encoded.size() <= limit) return encoded.toByteArray();
+            if (encoded.size() <= LanPreview.MAX_FRAME_BYTES) return encoded.toByteArray();
         }
         return null;
     }

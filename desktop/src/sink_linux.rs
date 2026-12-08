@@ -22,6 +22,14 @@ use std::{
 pub struct VirtualMic {
     pulse: Pulse,
     modules: Vec<u32>,
+    playback: Option<Playback>,
+}
+
+pub struct Monitor {
+    _playback: Playback,
+}
+
+struct Playback {
     stopped: Arc<AtomicBool>,
     writer: Option<thread::JoinHandle<()>>,
 }
@@ -38,8 +46,7 @@ impl VirtualMic {
         let mut mic = Self {
             pulse: Pulse::connect()?,
             modules: Vec::new(),
-            stopped: Arc::new(AtomicBool::new(false)),
-            writer: None,
+            playback: None,
         };
         let suffix = std::process::id();
         let sink = format!("phonemic_playback_{suffix}");
@@ -53,24 +60,53 @@ impl VirtualMic {
             &format!("master={sink}.monitor source_name={source} channels=1 channel_map=mono source_properties=device.description={OUTPUT_NAME}"),
         )?);
 
-        let (ready, status) = mpsc::sync_channel(1);
-        let stopped = mic.stopped.clone();
-        mic.writer = Some(thread::spawn(move || {
-            write_audio(&sink, samples, meter, stopped, ready, rate)
-        }));
-        status
-            .recv_timeout(Duration::from_secs(5))
-            .context("等待 Linux 虚拟音频设备超时")??;
+        mic.playback = Some(Playback::start(sink, samples, meter, rate)?);
         Ok(mic)
     }
 }
 
 impl Drop for VirtualMic {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        drop(self.playback.take());
         for module in self.modules.drain(..).rev() {
             let _ = self.pulse.unload(module);
         }
+    }
+}
+
+impl Monitor {
+    pub fn start(samples: Samples, meter: Arc<OutputMeter>, rate: u32) -> Result<Self> {
+        let sink = Pulse::connect()?.default_output()?;
+        if sink.starts_with("phonemic_playback_") {
+            bail!("请将系统声音输出切换到扬声器或耳机。");
+        }
+        Ok(Self {
+            _playback: Playback::start(sink, samples, meter, rate)?,
+        })
+    }
+}
+
+impl Playback {
+    fn start(sink: String, samples: Samples, meter: Arc<OutputMeter>, rate: u32) -> Result<Self> {
+        let (ready, status) = mpsc::sync_channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let running = stopped.clone();
+        let writer =
+            thread::spawn(move || write_audio(&sink, samples, meter, running, ready, rate));
+        let playback = Self {
+            stopped,
+            writer: Some(writer),
+        };
+        status
+            .recv_timeout(Duration::from_secs(5))
+            .context("等待 Linux 音频输出超时")??;
+        Ok(playback)
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
         if let Some(thread) = self.writer.take() {
             if thread.is_finished() {
                 let _ = thread.join();
@@ -157,6 +193,20 @@ struct Pulse {
 }
 
 impl Pulse {
+    fn default_output(&mut self) -> Result<String> {
+        let result = Rc::new(Cell::new(None));
+        let callback = result.clone();
+        let _operation = self.context.introspect().get_server_info(move |info| {
+            callback.set(Some(
+                info.default_sink_name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .context("未找到系统声音输出设备。"),
+            ));
+        });
+        self.wait(|_| result.take())
+    }
+
     fn connect() -> Result<Self> {
         let mainloop = Mainloop::new().context("无法创建 PulseAudio 事件循环")?;
         let mut context =

@@ -8,7 +8,7 @@
     <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>13</string>
+    <key>CFBundleVersion</key><string>14</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>通过蓝牙向已配对的电脑实时传送手机麦克风音频。</string>
     <key>NSMicrophoneUsageDescription</key><string>把 iPhone 的麦克风作为电脑的音频输入。</string>

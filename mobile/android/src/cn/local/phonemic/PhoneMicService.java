@@ -64,7 +64,7 @@ public final class PhoneMicService extends Service {
     private static final byte[] LIVE = "PM5LIVE".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] PAUSED = "PM5PAUSE".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RESET = "PM5RESET".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] VIDEO_HEADER = {'P', 'M', 'V', '!', (byte) 0xff};
+    private static final byte[] VIDEO_REQUEST = "PMVREQ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_OFF = "PMVOFF".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_SWITCH = "PMVSW".getBytes(StandardCharsets.US_ASCII);
     private static final String CHANNEL = "phonemic_capture";
@@ -97,6 +97,7 @@ public final class PhoneMicService extends Service {
     interface CameraControl {
         boolean select(boolean front);
         boolean requestDirectWifiPermission();
+        void onCameraRouteChanged();
     }
 
     final class LocalBinder extends Binder {
@@ -140,21 +141,38 @@ public final class PhoneMicService extends Service {
         cameraControl = control;
     }
 
-    int cameraBandwidth() {
+    boolean cameraWifiReady() {
         Session current = session;
-        if (current == null) return 0;
-        if (current.cameraOverWifi()) return CameraFeed.WIFI;
-        return current.videoPicture == null ? current.effectiveVideoBudget() : 0;
+        return current != null && current.cameraLan() != null;
     }
 
-    void cameraFrame(byte[] picture, boolean wifi) {
-        if (session != null) session.videoFrame(picture, wifi);
+    boolean hasCameraWifi() {
+        Session current = session;
+        return current != null && current.cameraLan('A') != null;
+    }
+
+    void requestCameraWifi() {
+        Session current = session;
+        if (current != null && current.audioConfigured && current.cameraLan() == null
+                && current.videoSource != 'W' && current.direct.supportsParallel()) {
+            current.cameraRequested = true;
+            current.videoState = VIDEO_REQUEST;
+            current.pump();
+        }
+    }
+
+    void cameraFrame(byte[] picture) {
+        Session current = session;
+        if (current != null && current.audioConfigured) {
+            LanPreview lan = current.cameraLan();
+            if (lan != null) lan.frame(picture);
+        }
     }
 
     void cameraReady(boolean front, int lenses) {
         Session current = session;
-        if (current != null && current.client != null) {
-            current.cameraRunning = true;
+        if (current != null && current.client != null && current.cameraLan('A') != null) {
+            current.cameraRequested = true;
             current.videoState = new byte[]{'P', 'M', 'V', ':', (byte) (front ? 'F' : 'R'), ':',
                     (byte) ('0' + lenses)};
             current.pump();
@@ -162,8 +180,8 @@ public final class PhoneMicService extends Service {
     }
 
     void cameraClosed() {
-        if (session != null) {
-            session.cameraRunning = false;
+        if (session != null && session.cameraRequested) {
+            session.cameraRequested = false;
             session.closeDirect();
             session.clearVideo(VIDEO_OFF);
         }
@@ -304,15 +322,8 @@ public final class PhoneMicService extends Service {
         private byte[] videoKey;
         private volatile LanPreview lanVideo;
         private volatile char videoSource = 'A';
-        private volatile int videoBudget;
-        private volatile int pausedVideoBudget;
-        private volatile byte[] videoPicture;
-        private int videoOffset;
-        private int videoId;
-        private long nextFragmentAt;
-        private boolean videoWakeScheduled;
         private byte[] videoState;
-        private boolean cameraRunning;
+        private boolean cameraRequested;
         private final DirectWifi direct = new DirectWifi(PhoneMicService.this, main);
         private final DirectFragments directOffer = new DirectFragments();
         private final DirectFragments directStream = new DirectFragments();
@@ -449,7 +460,7 @@ public final class PhoneMicService extends Service {
                     probe(attempt, mtuPayloads.getOrDefault(device, PROBE_SIZES[0]));
                 } else if (startup != null) {
                     payload = startup.payload;
-                    boolean success = beginCapture(new MediaSettings(startup.rate, 0, 0), startup.paused);
+                    boolean success = beginCapture(new MediaSettings(startup.rate), startup.paused);
                     if (respond) server.sendResponse(device, id,
                             success ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
                     if (success) {
@@ -507,19 +518,18 @@ public final class PhoneMicService extends Service {
             }
             if ("VDIAL".equals(command) && videoKey != null && !videoAddresses.isEmpty()) {
                 closeLan();
-                lanVideo = new LanPreview(PhoneMicService.this, videoKey, new ArrayList<>(videoAddresses));
+                lanVideo = new LanPreview(PhoneMicService.this, videoKey,
+                        new ArrayList<>(videoAddresses), null, this::cameraRouteChanged);
                 return true;
             }
-            if ("VSEL:A".equals(command) || "VSEL:W".equals(command)
-                    || "VSEL:D".equals(command) || "VSEL:B".equals(command)) {
+            if ("VSEL:A".equals(command) || "VSEL:W".equals(command) || "VSEL:D".equals(command)) {
                 videoSource = command.charAt(5);
-                videoPicture = null;
                 LanPreview lan = lanVideo;
                 if (lan != null) lan.clear();
-                if (videoSource == 'W' || videoSource == 'B') closeDirect();
+                if (videoSource == 'W') closeDirect();
                 LanPreview peer = directVideo;
                 if (peer != null) peer.clear();
-                nextFragmentAt = 0;
+                cameraRouteChanged();
                 return true;
             }
             if ("VLENS:F".equals(command) || "VLENS:R".equals(command)) {
@@ -529,7 +539,7 @@ public final class PhoneMicService extends Service {
                 if (directToken == DirectFragments.token(bytes)) closeDirect();
                 return true;
             }
-            if (cameraRunning && bytes.length > 8 && bytes.length <= 20
+            if (cameraRequested && bytes.length > 8 && bytes.length <= 20
                     && (videoSource == 'A' || videoSource == 'D')) {
                 if (command.startsWith("DTMP")) {
                     byte[] offer = directOffer.accept(bytes, 96);
@@ -546,7 +556,7 @@ public final class PhoneMicService extends Service {
                         directVideo = new LanPreview(PhoneMicService.this,
                                 Arrays.copyOfRange(stream, 2, 18),
                                 Collections.singletonList(new InetSocketAddress(directHost, port)),
-                                directNetwork);
+                                directNetwork, this::cameraRouteChanged);
                     }
                     return true;
                 }
@@ -618,41 +628,24 @@ public final class PhoneMicService extends Service {
             directStream.clear();
         }
 
-        private int effectiveVideoBudget() {
-            return microphone == null ? pausedVideoBudget : videoBudget;
-        }
-
-        private boolean cameraOverWifi() {
-            return cameraLan() != null;
-        }
-
         private LanPreview cameraLan() {
-            char preferred = videoSource;
-            if (preferred == 'B' && effectiveVideoBudget() > 0) return null;
+            return cameraLan(videoSource);
+        }
+
+        private LanPreview cameraLan(char preferred) {
             LanPreview lan = lanVideo;
             if (preferred != 'D' && lan != null && lan.ready()) return lan;
             LanPreview peer = directVideo;
             return (preferred == 'A' || preferred == 'D') && peer != null && peer.ready() ? peer : null;
         }
 
-        private void videoFrame(byte[] picture, boolean wifi) {
-            LanPreview lan = cameraLan();
-            if (!audioConfigured || wifi != (lan != null)) return;
-            if (wifi) {
-                if (lan != null) lan.frame(picture);
-                videoPicture = null;
-            } else if (effectiveVideoBudget() > 0 && videoPicture == null
-                    && picture.length <= CameraFeed.MAX_BLE_FRAME_BYTES) {
-                videoPicture = picture;
-                videoOffset = 0;
-                videoId++;
-                pump();
-            }
+        private void cameraRouteChanged() {
+            main.post(() -> {
+                if (session == this && cameraControl != null) cameraControl.onCameraRouteChanged();
+            });
         }
 
         private void clearVideo(byte[] marker) {
-            videoPicture = null;
-            nextFragmentAt = 0;
             LanPreview lan = lanVideo;
             if (lan != null) lan.clear();
             LanPreview peer = directVideo;
@@ -697,9 +690,6 @@ public final class PhoneMicService extends Service {
         private void applySettings(MediaSettings settings) {
             AudioRecord input = microphone;
             audioRate = input == null ? settings.rate : Math.min(settings.rate, input.getSampleRate());
-            videoBudget = settings.liveVideo;
-            pausedVideoBudget = settings.pausedVideo;
-            if (effectiveVideoBudget() == 0) videoPicture = null;
             if (audioConfigured) pump();
         }
 
@@ -936,47 +926,12 @@ public final class PhoneMicService extends Service {
                 else main.postDelayed(this::pump, 10);
             } else if (microphone != null && testRemaining > 0) {
                 sendTestPacket();
-            } else {
-                videoFragment();
             }
         }
 
         private void sendTestPacket() {
             if (send(testPacket)) testRemaining--;
             else main.postDelayed(this::pump, 35);
-        }
-
-        private void videoFragment() {
-            int budget = effectiveVideoBudget();
-            if (videoPicture == null || budget == 0 || cameraOverWifi()) return;
-            long wait = nextFragmentAt - SystemClock.elapsedRealtime();
-            if (wait > 0) {
-                if (!videoWakeScheduled) {
-                    videoWakeScheduled = true;
-                    main.postDelayed(() -> {
-                        videoWakeScheduled = false;
-                        pump();
-                    }, wait);
-                }
-                return;
-            }
-            int count = Math.min(videoPicture.length - videoOffset, payload - 11);
-            if (count <= 0) return;
-            byte[] fragment = Arrays.copyOf(VIDEO_HEADER, 11 + count);
-            fragment[5] = (byte) videoId;
-            fragment[6] = (byte) (videoId >>> 8);
-            fragment[7] = (byte) videoOffset;
-            fragment[8] = (byte) (videoOffset >>> 8);
-            fragment[9] = (byte) videoPicture.length;
-            fragment[10] = (byte) (videoPicture.length >>> 8);
-            System.arraycopy(videoPicture, videoOffset, fragment, 11, count);
-            if (send(fragment)) {
-                videoOffset += count;
-                nextFragmentAt = SystemClock.elapsedRealtime() + fragment.length * 1000L / budget;
-                if (videoOffset == videoPicture.length) videoPicture = null;
-            } else {
-                main.postDelayed(this::pump, 40);
-            }
         }
 
         @SuppressWarnings("deprecation")
@@ -1014,13 +969,10 @@ public final class PhoneMicService extends Service {
             }
             closeLan();
             closeDirect();
-            cameraRunning = false;
+            cameraRequested = false;
             videoKey = null;
             videoAddresses.clear();
-            videoBudget = 0;
-            pausedVideoBudget = 0;
             videoSource = 'A';
-            videoPicture = null;
             videoState = null;
             client = null;
             sending = false;
@@ -1082,13 +1034,9 @@ public final class PhoneMicService extends Service {
 
     private static final class MediaSettings {
         final int rate;
-        final int liveVideo;
-        final int pausedVideo;
 
-        MediaSettings(int rate, int liveVideo, int pausedVideo) {
+        MediaSettings(int rate) {
             this.rate = rate;
-            this.liveVideo = liveVideo;
-            this.pausedVideo = pausedVideo;
         }
 
         static MediaSettings parse(String command) {
@@ -1101,7 +1049,7 @@ public final class PhoneMicService extends Service {
                 int paused = Integer.parseInt(fields[2]);
                 if (rate < BleCodec.MIN_RATE || rate > BleCodec.CAPTURE_RATE
                         || live < 0 || paused < live || paused > 8000) return null;
-                return new MediaSettings(rate, live, paused);
+                return new MediaSettings(rate);
             } catch (NumberFormatException invalid) {
                 return null;
             }

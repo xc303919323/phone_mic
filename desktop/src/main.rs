@@ -15,7 +15,7 @@ use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout, Instant};
 use uuid::{uuid, Uuid};
 
@@ -78,6 +78,7 @@ enum Capture {
 
 enum Command {
     Capture(Capture),
+    Monitor(bool),
     CameraSource(camera::Preference),
     CameraLens(camera::Lens),
     RefreshSources,
@@ -141,8 +142,59 @@ enum Feedback {
     Audio(Levels),
     Meter(Peaks),
     Capture(Capture),
+    Monitor(Result<bool, &'static str>),
     ControlError(&'static str),
     CameraError(&'static str),
+}
+
+struct Listening {
+    _stop: std::sync::mpsc::Sender<()>,
+    started: Option<oneshot::Receiver<bool>>,
+    samples: sink::Samples,
+    meter: Arc<sink::OutputMeter>,
+}
+
+impl Listening {
+    fn start() -> Self {
+        let samples = Arc::new(sink::PlaybackBuffer::new(
+            (codec::PCM_RATE / 2) as usize,
+            codec::PCM_RATE,
+        ));
+        let meter = Arc::new(sink::OutputMeter::default());
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let (ready, started) = oneshot::channel();
+        let audio = samples.clone();
+        let output_meter = meter.clone();
+        std::thread::spawn(move || {
+            match sink::Monitor::start(audio, output_meter, codec::PCM_RATE) {
+                Ok(_output) => {
+                    if ready.send(true).is_ok() {
+                        let _ = stopped.recv();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("PhoneMic monitor: {error:#}");
+                    let _ = ready.send(false);
+                }
+            }
+        });
+        Self {
+            _stop: stop,
+            started: Some(started),
+            samples,
+            meter,
+        }
+    }
+
+    fn startup_result(&mut self) -> Option<bool> {
+        let result = match self.started.as_mut()?.try_recv() {
+            Ok(ready) => ready,
+            Err(oneshot::error::TryRecvError::Closed) => false,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+        };
+        self.started = None;
+        Some(result)
+    }
 }
 
 fn dbfs(peak: f32) -> String {
@@ -243,9 +295,12 @@ async fn terminal(command: &str) -> Result<()> {
                 println!("{}\n{}", levels.input_text(), levels.output_text())
             }
             Feedback::Meter(_) => {}
+            Feedback::Monitor(Ok(_)) => {}
             Feedback::Capture(Capture::Paused) => println!("麦克风已暂停。"),
             Feedback::Capture(Capture::Live) => println!("麦克风已开启。"),
-            Feedback::ControlError(message) | Feedback::CameraError(message) => {
+            Feedback::ControlError(message)
+            | Feedback::CameraError(message)
+            | Feedback::Monitor(Err(message)) => {
                 println!("{message}")
             }
         },
@@ -513,8 +568,6 @@ async fn stream(
     let mut refresh = Some(Box::pin(refresh_camera(wifi_offer.clone())));
     let mut refresh_requested = false;
     let mut checked_wifi = Instant::now();
-    camera.enable_bluetooth(video_budget(settings, capture) > 0);
-    let mut fragments = camera::Fragments::default();
 
     let send_link_update = |update| async move {
         let command = match update {
@@ -530,6 +583,7 @@ async fn stream(
     let mut link_update = None;
     let mut probe: Option<audio::BandwidthProbe> = None;
     let mut playback = audio::Playback::default();
+    let mut listening: Option<Listening> = None;
     let mut levels = Levels {
         packet_bytes: codec::packet_bytes(settings.rate, packet_bytes),
         source_rate: settings.rate,
@@ -567,7 +621,6 @@ async fn stream(
                             link.reset_delivery();
                         }
                         settings = next;
-                        camera.enable_bluetooth(video_budget(settings, capture) > 0);
                     }
                     LinkUpdate::Apply(_) => desired_settings = settings,
                     LinkUpdate::Measure if !accepted => probe = None,
@@ -581,6 +634,16 @@ async fn stream(
             }
             Some(command) = commands.recv() => {
                 match command {
+                    Command::Monitor(enabled) => {
+                        if enabled && capture == Capture::Live {
+                            if listening.is_none() {
+                                listening = Some(Listening::start());
+                            }
+                        } else {
+                            listening = None;
+                            report(Feedback::Monitor(Ok(false)));
+                        }
+                    }
                     Command::Capture(command) => {
                         *previous_capture = command;
                         if timeout(Duration::from_secs(4), phone.write(control, command.command(), WriteType::WithResponse))
@@ -613,6 +676,18 @@ async fn stream(
             _ = heartbeat.tick() => {
                 if meter.failed() {
                     return Err(anyhow::anyhow!("PhoneMic 音频输出中断。请点击重新检测音频设备。").context(LinkLost));
+                }
+                if let Some(ready) = listening.as_mut().and_then(Listening::startup_result) {
+                    if ready {
+                        report(Feedback::Monitor(Ok(true)));
+                    } else {
+                        listening = None;
+                        report(Feedback::Monitor(Err("无法监听。请检查系统的扬声器或耳机输出。")));
+                    }
+                }
+                if listening.as_ref().is_some_and(|output| output.meter.failed()) {
+                    listening = None;
+                    report(Feedback::Monitor(Err("监听已中断。请检查系统声音输出。")));
                 }
                 let now = Instant::now();
                 if probe.as_ref().is_some_and(|probe| probe.expired(now)) {
@@ -657,8 +732,9 @@ async fn stream(
                     {
                         checked_wifi = Instant::now();
                         let offer = lan.as_ref().map_or_else(Vec::new, |lan| lan.offer(direct.excluded_address()));
-                        if refresh_requested || offer != wifi_offer {
-                            refresh_requested = false;
+                        let retry_wifi = refresh_requested && !camera.status().wifi;
+                        refresh_requested = false;
+                        if retry_wifi || offer != wifi_offer {
                             wifi_offer = offer;
                             refresh = Some(Box::pin(refresh_camera(wifi_offer.clone())));
                         }
@@ -690,20 +766,13 @@ async fn stream(
                 if direct.notification(&item.value).await {
                     continue;
                 }
-                if item.value.starts_with(camera::BLE_PREFIX) {
-                    if let Some(jpeg) = fragments.accept(&item.value) {
-                        camera.publish(camera::Source::Bluetooth, jpeg);
-                    }
-                    continue;
-                }
                 if item.value == b"PMVOFF" {
-                    fragments = camera::Fragments::default();
+                    direct.camera_closed();
                     camera.lens_closed();
                     camera.recordings.stop(recording::Kind::Video);
                     continue;
                 }
                 if item.value == b"PMVSW" {
-                    fragments = camera::Fragments::default();
                     camera.clear_picture();
                     continue;
                 }
@@ -723,13 +792,15 @@ async fn stream(
                     if next != capture || item.value == b"PM5RESET" {
                         capture = next;
                         *previous_capture = capture;
-                        camera.enable_bluetooth(video_budget(settings, capture) > 0);
                         playback = audio::Playback::default();
                         link.reset_delivery();
                         probe = None;
                         next_probe = now + PROBE_INTERVAL;
                         measure_delivery_after = now + Duration::from_secs(2);
                         if capture == Capture::Paused {
+                            if listening.take().is_some() {
+                                report(Feedback::Monitor(Ok(false)));
+                            }
                             while samples.frames.pop().is_some() {}
                             input_peak = 0.0;
                             meter.snapshot();
@@ -743,9 +814,12 @@ async fn stream(
                     continue;
                 }
                 let Some(packet) = codec::Packet::parse(&item.value, packet_bytes) else { continue; };
+                let frames = (packet.frames() * codec::PCM_RATE as usize).div_ceil(usize::from(packet.rate));
                 if levels.packets == 0 || levels.source_rate != packet.rate || levels.packet_bytes != item.value.len() {
-                    let frames = (packet.frames() * codec::PCM_RATE as usize).div_ceil(usize::from(packet.rate));
                     samples.set_packet_size(frames, codec::PCM_RATE);
+                }
+                if let Some(output) = &listening {
+                    output.samples.set_packet_size(frames, codec::PCM_RATE);
                 }
                 let multiplier = gain.multiplier();
                 let mut recording = camera.recordings.wants_audio().then(Vec::new);
@@ -753,6 +827,9 @@ async fn stream(
                     input_peak = input_peak.max(level.abs());
                     let output = gain::amplify(level, multiplier);
                     samples.frames.force_push(output);
+                    if let Some(listening) = &listening {
+                        listening.samples.frames.force_push(output);
+                    }
                     if let Some(pcm) = &mut recording {
                         pcm.push((output * 32768.0).clamp(-32768.0, 32767.0) as i16);
                     }
@@ -793,13 +870,6 @@ fn capture_start_commands(
         return Err(StartupRejected::PausedLegacy.into());
     }
     Ok((Some(format!("TEST:{packet_bytes}")), settings.command()))
-}
-
-fn video_budget(settings: audio::Settings, capture: Capture) -> u32 {
-    match capture {
-        Capture::Live => settings.live_video,
-        Capture::Paused => settings.paused_video,
-    }
 }
 
 async fn refresh_camera(
