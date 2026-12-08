@@ -1,5 +1,9 @@
-use super::{camera, gain, lang, recording, sink, Capture, Command, Feedback, Levels, Peaks};
+use super::{
+    ble, camera, gain, lang, recording, sink, Capture, Command, ConnectionTarget, Feedback, Levels,
+    Peaks,
+};
 use anyhow::Result;
+use btleplug::api::Peripheral as _;
 use btleplug::platform::{Adapter, Peripheral};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 use futures::FutureExt;
@@ -8,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc as async_mpsc, oneshot, OnceCell};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch, OnceCell};
 
 const BLUE: Color32 = Color32::from_rgb(44, 83, 206);
 
@@ -19,11 +23,17 @@ enum OutputTest {
 }
 
 enum Notice {
-    Phones(Result<Vec<(String, Peripheral)>>),
+    PhoneFound(String, Peripheral),
+    ScanFinished(Result<()>),
     Connection(Feedback),
     Closed(Result<()>),
     TestPeak(f32),
     OutputTest(Result<(u64, f32)>),
+}
+
+struct Scan {
+    stop: Option<oneshot::Sender<()>>,
+    done: watch::Receiver<bool>,
 }
 
 struct PhoneMic {
@@ -35,6 +45,8 @@ struct PhoneMic {
     sender: mpsc::Sender<Notice>,
     messages: mpsc::Receiver<Notice>,
     phones: Vec<(String, Peripheral)>,
+    scan: Option<Scan>,
+    preparation: Option<ble::Preparation>,
     selected: usize,
     code: String,
     status: String,
@@ -97,6 +109,8 @@ pub fn run() -> Result<()> {
                 sender,
                 messages,
                 phones: Vec::new(),
+                scan: None,
+                preparation: None,
                 selected: 0,
                 code: String::new(),
                 status: "在手机上打开 PhoneMic，点击「开始广播」。".into(),
@@ -193,22 +207,30 @@ impl eframe::App for PhoneMic {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(notice) = self.messages.try_recv() {
             match notice {
-                Notice::Phones(result) => {
-                    self.busy = false;
-                    self.status = match result {
-                        Ok(phones) => {
-                            self.phones = phones;
-                            self.selected = 0;
-                            if self.phones.is_empty() {
-                                "没有发现正在广播的手机。".into()
-                            } else {
-                                "输入手机上显示的六位配对码。".into()
-                            }
-                        }
-                        Err(error) => format!("{error:#}"),
-                    };
+                Notice::PhoneFound(name, phone) => {
+                    self.phones.push((name, phone));
+                    if !self.busy && self.phones.len() == 1 {
+                        self.status = "输入手机上显示的六位配对码。".into();
+                    }
+                }
+                Notice::ScanFinished(result) => {
+                    self.scan = None;
+                    if !self.busy && self.phones.is_empty() {
+                        self.status = result.map_or_else(
+                            |error| format!("{error:#}"),
+                            |_| "没有发现正在广播的手机。".into(),
+                        );
+                    }
                 }
                 Notice::Connection(Feedback::Stage(status)) => self.status = status.into(),
+                Notice::Connection(Feedback::Reconnecting) => {
+                    self.capture = None;
+                    self.changing_capture = false;
+                    self.preview = None;
+                    self.pending_lens = None;
+                    self.peaks = Peaks::default();
+                    self.status = "蓝牙连接已中断，正在重连原手机…".into();
+                }
                 Notice::Connection(Feedback::Audio(levels)) => self.levels = levels,
                 Notice::Connection(Feedback::Meter(peaks)) => self.update_peaks(peaks),
                 Notice::Connection(Feedback::Capture(capture)) => {
@@ -233,6 +255,7 @@ impl eframe::App for PhoneMic {
                     self.camera_note = Some(message);
                 }
                 Notice::Closed(result) => {
+                    let refresh = result.is_ok();
                     self.busy = false;
                     self.stop = None;
                     self.capture = None;
@@ -247,6 +270,9 @@ impl eframe::App for PhoneMic {
                     self.refreshing = None;
                     self.status =
                         result.map_or_else(|e| format!("{e:#}"), |_| "连接已结束。".into());
+                    if refresh && self.scan.is_none() {
+                        self.scan(context);
+                    }
                 }
                 Notice::TestPeak(virtual_mic) => {
                     self.update_peaks(Peaks {
@@ -546,6 +572,7 @@ impl PhoneMic {
             );
             ui.add_space(9.0);
             ui.label(RichText::new(language.text("附近设备")).strong());
+            let previous_selection = self.selected;
             ui.horizontal(|ui| {
                 let available = (ui.available_width() - 98.0).max(120.0);
                 ui.add_enabled_ui(!self.busy && !self.phones.is_empty(), |ui| {
@@ -562,7 +589,7 @@ impl PhoneMic {
                     ui,
                     language.text("搜索手机"),
                     ButtonStyle::Secondary,
-                    !self.busy,
+                    !self.busy && self.scan.is_none(),
                 )
                 .clicked()
                 {
@@ -602,6 +629,9 @@ impl PhoneMic {
             let response = ui.add_enabled(!self.busy, input);
             if response.changed() {
                 self.code.retain(|digit| digit.is_ascii_digit());
+            }
+            if response.changed() || self.selected != previous_selection || self.scan.is_none() {
+                self.prepare_phone();
             }
             let can_connect = !self.busy
                 && !matches!(self.test_result, Some(OutputTest::Playing))
@@ -760,11 +790,11 @@ impl PhoneMic {
                     }
                     if self.levels.source_rate > 0 {
                         let status = if language == lang::Language::Chinese {
-                            format!("麦克风蓝牙 · {} / {} 样本/秒 · 丢包 {}",
-                                self.levels.samples_per_second, self.levels.source_rate, self.levels.dropped)
+                            format!("蓝牙麦克风 · {} Hz 采样 · 实收 {} 样本/秒 · 丢包 {}",
+                                self.levels.source_rate, self.levels.samples_per_second, self.levels.dropped)
                         } else {
-                            format!("Bluetooth mic · {} / {} samples/s · {} dropped",
-                                self.levels.samples_per_second, self.levels.source_rate, self.levels.dropped)
+                            format!("Bluetooth mic · {} Hz sampling · {} samples/s received · {} dropped",
+                                self.levels.source_rate, self.levels.samples_per_second, self.levels.dropped)
                         };
                         ui.label(RichText::new(status).color(colors.muted));
                     }
@@ -878,7 +908,11 @@ impl PhoneMic {
                 let label = if self.pending_lens.is_some() {
                     language.text("正在切换镜头…")
                 } else if video.lens.is_some() {
-                    language.text("正在接收画面…")
+                    if !video.wifi && !video.wifi_direct && !video.bluetooth {
+                        language.text("蓝牙带宽不足以传送 360p")
+                    } else {
+                        language.text("正在接收画面…")
+                    }
                 } else {
                     language.text("请在手机端开启摄像头")
                 };
@@ -926,7 +960,7 @@ impl PhoneMic {
                 );
                 if video.live == Some(camera::Source::Bluetooth) {
                     ui.label(
-                        RichText::new(language.text("蓝牙预览 · 720p 走 Wi‑Fi"))
+                        RichText::new(language.text("蓝牙画面更新较慢"))
                             .size(12.0)
                             .color(colors.muted),
                     );
@@ -1023,30 +1057,90 @@ impl PhoneMic {
     }
 
     fn scan(&mut self, context: &egui::Context) {
-        self.busy = true;
+        self.preparation = None;
         self.phones.clear();
+        self.selected = 0;
         self.status = "正在搜索附近的 PhoneMic 手机…".into();
         let sender = self.sender.clone();
         let repaint = context.clone();
-        let runtime = self.runtime.clone();
         let adapter = self.adapter.clone();
-        thread::spawn(move || {
-            let result = runtime.block_on(async {
+        let (stop, cancelled) = oneshot::channel();
+        let (finished, done) = watch::channel(false);
+        self.scan = Some(Scan {
+            stop: Some(stop),
+            done,
+        });
+        self.runtime.spawn(async move {
+            let mut cancel = cancelled.map(|_| ());
+            let result = async {
                 let adapter = tokio::time::timeout(
                     Duration::from_secs(5),
                     adapter.get_or_try_init(super::system_adapter),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("系统蓝牙未响应，请重新搜索。"))??;
-                super::discover(adapter).await
-            });
-            let _ = sender.send(Notice::Phones(result));
+                ble::discover(
+                    adapter,
+                    |name, phone| {
+                        let _ = sender.send(Notice::PhoneFound(name, phone));
+                        repaint.request_repaint();
+                    },
+                    &mut cancel,
+                )
+                .await
+            }
+            .await;
+            let _ = finished.send(true);
+            let _ = sender.send(Notice::ScanFinished(result));
             repaint.request_repaint();
         });
     }
 
+    fn stop_scan(&mut self) -> Option<watch::Receiver<bool>> {
+        let scan = self.scan.as_mut()?;
+        if let Some(stop) = scan.stop.take() {
+            let _ = stop.send(());
+        }
+        Some(scan.done.clone())
+    }
+
+    fn prepare_phone(&mut self) {
+        let Some((_, phone)) = self
+            .phones
+            .get(self.selected)
+            .filter(|_| !self.code.is_empty())
+        else {
+            self.preparation = None;
+            return;
+        };
+        if !self.route.state.available()
+            || self.busy
+            || self
+                .preparation
+                .as_ref()
+                .is_some_and(|setup| setup.id == phone.id())
+        {
+            return;
+        }
+        let phone = phone.clone();
+        let scan = self.stop_scan();
+        self.preparation = Some(ble::Preparation::start(&self.runtime, phone, scan));
+    }
+
     fn connect(&mut self, context: &egui::Context) {
+        let Some(adapter) = self.adapter.get().cloned() else {
+            return;
+        };
         let phone = self.phones[self.selected].1.clone();
+        let target = ConnectionTarget {
+            preparation: self
+                .preparation
+                .take()
+                .filter(|setup| setup.id == phone.id()),
+            scan: self.stop_scan(),
+            adapter,
+            phone,
+        };
         let code = self.code.clone();
         let gain = self.gain.clone();
         let camera = Arc::clone(&self.camera);
@@ -1067,7 +1161,7 @@ impl PhoneMic {
         thread::spawn(move || {
             let mut cancel = cancel.map(|_| ());
             let result = runtime.block_on(super::connect(
-                &phone,
+                target,
                 &code,
                 &gain,
                 camera,

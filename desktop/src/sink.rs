@@ -1,11 +1,39 @@
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 
 pub const OUTPUT_NAME: &str = "PhoneMic";
-pub type Samples = Arc<ArrayQueue<f32>>;
+pub type Samples = Arc<PlaybackBuffer>;
+
+pub struct PlaybackBuffer {
+    pub frames: ArrayQueue<f32>,
+    preroll: AtomicUsize,
+}
+
+impl PlaybackBuffer {
+    pub fn new(capacity: usize, rate: u32) -> Self {
+        Self {
+            frames: ArrayQueue::new(capacity),
+            preroll: AtomicUsize::new((rate * 8 / 100) as usize),
+        }
+    }
+
+    pub fn set_packet_size(&self, frames: usize, rate: u32) {
+        // A slow link can deliver audio in large, infrequent packets. Wait for
+        // more than one packet before playing so a little jitter fits in the queue.
+        let minimum = (rate * 8 / 100) as usize;
+        self.preroll.store(
+            minimum.max(frames + (rate / 25) as usize),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn preroll(&self) -> usize {
+        self.preroll.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -146,8 +174,6 @@ mod system {
     {
         let channels = usize::from(config.channels);
         let step = f64::from(source_rate) / f64::from(config.sample_rate.0);
-        let preroll = (source_rate * 8 / 100) as usize;
-        let target = f64::from(source_rate) / 10.0;
         let mut phase = 0.0;
         let mut current = 0.0;
         let mut next = 0.0;
@@ -157,13 +183,16 @@ mod system {
         Ok(device.build_output_stream(
             &config,
             move |buffer: &mut [T], _| {
-                if !playing && samples.len() >= preroll {
-                    current = samples.pop().unwrap_or_default();
-                    next = samples.pop().unwrap_or_default();
+                let preroll = samples.preroll();
+                if !playing && samples.frames.len() >= preroll {
+                    current = samples.frames.pop().unwrap_or_default();
+                    next = samples.frames.pop().unwrap_or_default();
                     phase = 0.0;
                     playing = true;
                 }
-                let correction = ((samples.len() as f64 - target) / 100_000.0).clamp(-0.005, 0.005);
+                let target = (preroll + (source_rate / 50) as usize) as f64;
+                let correction =
+                    ((samples.frames.len() as f64 - target) / 100_000.0).clamp(-0.005, 0.005);
                 let mut frames = 0;
                 let mut peak: f32 = 0.0;
                 for frame in buffer.chunks_mut(channels) {
@@ -182,7 +211,7 @@ mod system {
                     while phase >= 1.0 {
                         phase -= 1.0;
                         current = next;
-                        let Some(sample) = samples.pop() else {
+                        let Some(sample) = samples.frames.pop() else {
                             playing = false;
                             break;
                         };

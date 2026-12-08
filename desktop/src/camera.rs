@@ -3,10 +3,9 @@ use aes_gcm::{
     Aes128Gcm, Nonce,
 };
 use anyhow::{bail, Context, Result};
-use flate2::read::ZlibDecoder;
 use std::{
     collections::HashSet,
-    io::{Cursor, Read},
+    io::Cursor,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -19,7 +18,10 @@ use tokio::{
 };
 
 pub const MAX_JPEG: usize = 512 * 1024;
-const MAX_BLE_JPEG: usize = 16 * 1024;
+const MAX_BLE_JPEG: usize = 32 * 1024;
+const MIN_WIDTH: u32 = 640;
+const MIN_HEIGHT: u32 = 360;
+const MAX_DIMENSION: u32 = 1280;
 const FRAGMENT_HEADER: usize = 11;
 pub const BLE_PREFIX: &[u8] = b"PMV!\xff";
 
@@ -216,6 +218,17 @@ impl Inbox {
     }
 
     pub fn publish(&self, source: Source, picture: Vec<u8>) {
+        let Ok((width, height)) =
+            image::ImageReader::with_format(Cursor::new(&picture), image::ImageFormat::Jpeg)
+                .into_dimensions()
+        else {
+            return;
+        };
+        if !(MIN_WIDTH..=MAX_DIMENSION).contains(&width)
+            || !(MIN_HEIGHT..=MAX_DIMENSION).contains(&height)
+        {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.status.lens.is_none() {
             return;
@@ -249,56 +262,14 @@ impl InboxState {
 }
 
 pub fn decode(picture: Vec<u8>) -> Option<image::RgbaImage> {
-    if let Some(thumbnail) = picture.strip_prefix(b"PMB2") {
-        return decode_radio(thumbnail);
-    }
     let mut reader =
         image::ImageReader::with_format(Cursor::new(picture), image::ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1280);
-    limits.max_image_height = Some(1280);
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().ok().map(image::DynamicImage::into_rgba8)
-}
-
-fn decode_radio(picture: &[u8]) -> Option<image::RgbaImage> {
-    let (dimensions, compressed) = picture.split_at_checked(2)?;
-    let width = u32::from(dimensions[0]);
-    let height = u32::from(dimensions[1]);
-    if !(32..=128).contains(&width) || width % 16 != 0 || height * 16 != width * 9 {
-        return None;
-    }
-    let luma_len = (width * height / 2) as usize;
-    let expected = luma_len + (width / 4 * height.div_ceil(4)) as usize;
-    let mut packed = Vec::with_capacity(expected);
-    ZlibDecoder::new(compressed)
-        .take((expected + 1) as u64)
-        .read_to_end(&mut packed)
-        .ok()?;
-    if packed.len() != expected {
-        return None;
-    }
-    let (luma, chroma) = packed.split_at(luma_len);
-    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let pair = luma[((y * width + x) / 2) as usize];
-            let lum = if x % 2 == 0 { pair >> 4 } else { pair & 15 };
-            let uv = chroma[((y / 4) * (width / 4) + x / 4) as usize];
-            let luma = (i32::from(lum) * 17 - 16).max(0) * 298;
-            let cb = i32::from(uv >> 4) * 16 - 128;
-            let cr = i32::from(uv & 15) * 16 - 128;
-            let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
-            pixels.extend_from_slice(&[
-                byte(luma + 409 * cr),
-                byte(luma - 100 * cb - 208 * cr),
-                byte(luma + 516 * cb),
-                255,
-            ]);
-        }
-    }
-    image::RgbaImage::from_raw(width, height, pixels)
 }
 
 #[derive(Default)]
@@ -527,31 +498,54 @@ async fn read_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    fn fragment(offset: u16, data: &[u8]) -> Vec<u8> {
+    fn fragment(offset: u16, total: u16, data: &[u8]) -> Vec<u8> {
         [
             BLE_PREFIX,
             &1_u16.to_le_bytes(),
             &offset.to_le_bytes(),
-            &4_u16.to_le_bytes(),
+            &total.to_le_bytes(),
             data,
         ]
         .concat()
     }
 
+    fn color_frame(width: u32, height: u32) -> Vec<u8> {
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([70, 50, 200]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&pixels)
+            .unwrap();
+        jpeg
+    }
+
     #[test]
-    fn bluetooth_thumbnail_keeps_color_and_landscape_dimensions() {
-        let mut packed = vec![0x88_u8; 32 * 18 / 2];
-        packed.extend([0xc8; 8 * 5]);
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&packed).unwrap();
-        let mut frame = b"PMB2\x20\x12".to_vec();
-        frame.extend(encoder.finish().unwrap());
-        let picture = decode(frame).unwrap();
-        assert_eq!(picture.dimensions(), (32, 18));
-        let [r, g, b, _] = picture.get_pixel(12, 8).0;
+    fn bluetooth_preview_reassembles_a_360p_color_frame() {
+        let inbox = Inbox::default();
+        inbox.lens_ready(Lens::Front, 3);
+        let mut fragments = Fragments::default();
+        let frame = color_frame(640, 360);
+        for (index, chunk) in frame.chunks(233).enumerate() {
+            let packet = fragment((index * 233) as u16, frame.len() as u16, chunk);
+            if let Some(picture) = fragments.accept(&packet) {
+                inbox.publish(Source::Bluetooth, picture);
+            }
+        }
+        assert!(inbox.status().live == Some(Source::Bluetooth));
+        let picture = decode(inbox.take_frame().unwrap()).unwrap();
+        assert_eq!(picture.dimensions(), (640, 360));
+        let [r, g, b, _] = picture.get_pixel(320, 180).0;
         assert!(b > r && r > g);
+    }
+
+    #[test]
+    fn camera_discards_frames_below_360p() {
+        let inbox = Inbox::default();
+        inbox.lens_ready(Lens::Front, 3);
+        inbox.publish(Source::Bluetooth, color_frame(640, 359));
+        inbox.publish(Source::Wifi, color_frame(320, 180));
+        assert!(inbox.status().live.is_none());
+        assert!(inbox.take_frame().is_none());
     }
 
     #[tokio::test]
@@ -622,10 +616,10 @@ mod tests {
     #[test]
     fn reassembles_only_contiguous_camera_packets() {
         let mut fragments = Fragments::default();
-        assert_eq!(fragments.accept(&fragment(2, b"cd")), None);
-        assert_eq!(fragments.accept(&fragment(0, b"ab")), None);
+        assert_eq!(fragments.accept(&fragment(2, 4, b"cd")), None);
+        assert_eq!(fragments.accept(&fragment(0, 4, b"ab")), None);
         assert_eq!(
-            fragments.accept(&fragment(2, b"cd")),
+            fragments.accept(&fragment(2, 4, b"cd")),
             Some(b"abcd".to_vec())
         );
     }

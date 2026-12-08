@@ -33,6 +33,7 @@ import android.net.Network;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import java.nio.charset.StandardCharsets;
@@ -45,6 +46,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -55,13 +57,13 @@ public final class PhoneMicService extends Service {
     private static final UUID AUDIO = UUID.fromString("a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45f");
     private static final UUID CONTROL = UUID.fromString("a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb460");
     private static final UUID CCC = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
-    private static final int RATE = 16000;
-    private static final byte[] PROBE = {'P', 'M', '3', '!', (byte) 0xff};
-    private static final byte[] TEST = {'P', 'M', '3', '?', (byte) 0xff};
+    private static final byte[] PROBE = {'P', 'M', '5', '!', (byte) 0xff, 1};
+    private static final byte[] TEST = {'P', 'M', '5', '?', (byte) 0xff};
     private static final int[] PROBE_SIZES = {512, 244, 182, 96, 20};
 
-    private static final byte[] LIVE = "PM3LIVE".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] PAUSED = "PM3PAUSE".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] LIVE = "PM5LIVE".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PAUSED = "PM5PAUSE".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESET = "PM5RESET".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_HEADER = {'P', 'M', 'V', '!', (byte) 0xff};
     private static final byte[] VIDEO_OFF = "PMVOFF".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] VIDEO_SWITCH = "PMVSW".getBytes(StandardCharsets.US_ASCII);
@@ -278,10 +280,14 @@ public final class PhoneMicService extends Service {
         private final String code = String.format(Locale.ROOT, "%06d", new SecureRandom().nextInt(1_000_000));
         private final ArrayDeque<byte[]> packets = new ArrayDeque<>();
         private final Set<BluetoothDevice> subscribed = new HashSet<>();
+        private final HashMap<BluetoothDevice, Integer> mtuPayloads = new HashMap<>();
         private BluetoothGattServer server;
         private BluetoothGattCharacteristic audio;
         private BluetoothDevice client;
         private volatile AudioRecord microphone;
+        private PowerManager.WakeLock wakeLock;
+        private boolean wantsAudio;
+        private long lastContact;
         private boolean sending;
         private boolean sendingAudio;
         private int generation;
@@ -291,7 +297,8 @@ public final class PhoneMicService extends Service {
         private int testRemaining;
         private int submittedPackets;
         private int rejected;
-        private int sampleRate;
+        private boolean audioConfigured;
+        private volatile int audioRate;
         private byte[] pendingState;
         private final ArrayList<InetSocketAddress> videoAddresses = new ArrayList<>();
         private byte[] videoKey;
@@ -371,7 +378,15 @@ public final class PhoneMicService extends Service {
             main.post(() -> {
                 if (session != this) return;
                 subscribed.remove(device);
+                mtuPayloads.remove(device);
                 if (device.equals(client)) finishClient();
+            });
+        }
+
+        @Override
+        public void onMtuChanged(BluetoothDevice device, int mtu) {
+            main.post(() -> {
+                if (session == this) mtuPayloads.put(device, Math.max(20, Math.min(512, mtu - 3)));
             });
         }
 
@@ -411,37 +426,56 @@ public final class PhoneMicService extends Service {
                 if (session != this) return;
                 String value = new String(bytes, StandardCharsets.US_ASCII);
                 boolean valid = !prepared && offset == 0 && CONTROL.equals(characteristic.getUuid());
-                boolean configuring = valid && device.equals(client) && sampleRate == 0;
+                boolean fromClient = valid && device.equals(client);
+                boolean configuring = fromClient && !audioConfigured;
                 int size = configuring && payload == 0 ? selectedPayload(value) : 0;
-                int rate = configuring && payload > 0 ? selectedRate(value) : 0;
-                if (valid && client == null && subscribed.contains(device) && value.equals("PM3:" + code)) {
+                MediaSettings settings = fromClient ? MediaSettings.parse(value) : null;
+                Startup startup = configuring && payload == 0 ? Startup.parse(value, testedPayload) : null;
+                if (valid && (client == null || fromClient) && subscribed.contains(device) && value.equals("PM5:" + code)) {
+                    if (fromClient) {
+                        boolean inFlight = sending;
+                        finishClient();
+                        sending = inFlight;
+                    }
                     client = device;
                     testedPayload = 0;
+                    lastContact = SystemClock.elapsedRealtime();
                     if (respond) server.sendResponse(device, id, BluetoothGatt.GATT_SUCCESS, 0, null);
                     publish(Phase.CONNECTING, R.string.ble_measuring, null);
-                    probe(++generation, 0);
+                    int attempt = ++generation;
+                    main.postDelayed(() -> {
+                        if (session == this && generation == attempt && !audioConfigured) finishClient();
+                    }, 12000);
+                    probe(attempt, mtuPayloads.getOrDefault(device, PROBE_SIZES[0]));
+                } else if (startup != null) {
+                    payload = startup.payload;
+                    boolean success = beginCapture(new MediaSettings(startup.rate, 0, 0), startup.paused);
+                    if (respond) server.sendResponse(device, id,
+                            success ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
+                    if (success) {
+                        checkContact(generation);
+                    } else {
+                        finishClient();
+                        publish(Phase.WAITING, R.string.mic_record_failed, code);
+                    }
                 } else if (size > 0) {
                     payload = size;
                     testPacket = Arrays.copyOf(TEST, size);
                     testRemaining = 13;
                     if (respond) server.sendResponse(device, id, BluetoothGatt.GATT_SUCCESS, 0, null);
                     publish(Phase.CONNECTING, R.string.ble_bandwidth, null);
-                    int attempt = generation;
-                    main.postDelayed(() -> {
-                        if (session == this && generation == attempt && sampleRate == 0) finishClient();
-                    }, 12000);
                     pump();
-                } else if (rate > 0) {
-                    AudioRecord input = openMic();
+                } else if (configuring && payload > 0 && settings != null) {
+                    boolean success = beginCapture(settings, false);
                     if (respond) server.sendResponse(device, id,
-                            input != null ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
-                    if (input == null) {
-                        stop(R.string.mic_record_failed);
-                        return;
+                            success ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
+                    if (!success) {
+                        finishClient();
+                        publish(Phase.WAITING, R.string.mic_record_failed, code);
                     }
-                    startAudio(input, rate);
                 } else {
-                    boolean accepted = valid && device.equals(client) && (control(value) || videoControl(bytes, value));
+                    boolean accepted = fromClient && (control(value, settings) || videoControl(bytes, value));
+                    if (accepted) lastContact = SystemClock.elapsedRealtime();
                     if (respond) server.sendResponse(device, id,
                             accepted ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_FAILURE, 0, null);
                     if (!accepted && client == null && subscribed.contains(device) && ++rejected >= 5) {
@@ -452,7 +486,7 @@ public final class PhoneMicService extends Service {
         }
 
         private boolean videoControl(byte[] bytes, String command) {
-            if (sampleRate == 0) return false;
+            if (!audioConfigured) return false;
             if (bytes.length == 20 && command.startsWith("VKEY")) {
                 closeLan();
                 videoKey = Arrays.copyOfRange(bytes, 4, 20);
@@ -475,20 +509,6 @@ public final class PhoneMicService extends Service {
                 closeLan();
                 lanVideo = new LanPreview(PhoneMicService.this, videoKey, new ArrayList<>(videoAddresses));
                 return true;
-            }
-            if (command.startsWith("VCAP:") && command.length() <= 14) {
-                try {
-                    String[] limits = command.substring(5).split(":", -1);
-                    if (limits.length != 2) return false;
-                    int live = Integer.parseInt(limits[0]);
-                    int paused = Integer.parseInt(limits[1]);
-                    if (live < 0 || paused < live || paused > 8000) return false;
-                    videoBudget = live;
-                    pausedVideoBudget = paused;
-                    return true;
-                } catch (NumberFormatException invalid) {
-                    return false;
-                }
             }
             if ("VSEL:A".equals(command) || "VSEL:W".equals(command)
                     || "VSEL:D".equals(command) || "VSEL:B".equals(command)) {
@@ -617,11 +637,12 @@ public final class PhoneMicService extends Service {
 
         private void videoFrame(byte[] picture, boolean wifi) {
             LanPreview lan = cameraLan();
-            if (sampleRate == 0 || wifi != (lan != null)) return;
+            if (!audioConfigured || wifi != (lan != null)) return;
             if (wifi) {
                 if (lan != null) lan.frame(picture);
                 videoPicture = null;
-            } else if (effectiveVideoBudget() > 0 && videoPicture == null && picture.length <= 16384) {
+            } else if (effectiveVideoBudget() > 0 && videoPicture == null
+                    && picture.length <= CameraFeed.MAX_BLE_FRAME_BYTES) {
                 videoPicture = picture;
                 videoOffset = 0;
                 videoId++;
@@ -646,29 +667,56 @@ public final class PhoneMicService extends Service {
             if (previous != null) previous.close();
         }
 
-        private boolean control(String command) {
+        private boolean control(String command, MediaSettings settings) {
             if ("STOP".equals(command)) {
                 finishClient();
                 return true;
             }
-            if (sampleRate == 0) return false;
+            if (!audioConfigured) return false;
+            if (settings != null) {
+                applySettings(settings);
+                return true;
+            }
             switch (command) {
                 case "PAUSE": pauseCapture(); return true;
                 case "RESUME": return resumeCapture();
-                case "PING": queueState(); return true;
+                case "PING":
+                    if (wantsAudio && microphone == null && resumeCapture(true)) return true;
+                    queueState();
+                    return true;
+                case "MEASURE":
+                    if (microphone == null || testRemaining != 0) return false;
+                    testPacket = Arrays.copyOf(TEST, payload);
+                    testRemaining = 8;
+                    pump();
+                    return true;
                 default: return false;
             }
         }
 
+        private void applySettings(MediaSettings settings) {
+            AudioRecord input = microphone;
+            audioRate = input == null ? settings.rate : Math.min(settings.rate, input.getSampleRate());
+            videoBudget = settings.liveVideo;
+            pausedVideoBudget = settings.pausedVideo;
+            if (effectiveVideoBudget() == 0) videoPicture = null;
+            if (audioConfigured) pump();
+        }
+
         private void pauseCapture() {
-            if (sampleRate == 0) return;
+            if (!audioConfigured) return;
+            wantsAudio = false;
             stopCapture();
             publish(Phase.PAUSED, R.string.mic_paused_keep, null);
             queueState();
         }
 
         private boolean resumeCapture() {
-            if (sampleRate == 0) return false;
+            return resumeCapture(false);
+        }
+
+        private boolean resumeCapture(boolean recovering) {
+            if (!audioConfigured) return false;
             if (microphone != null) {
                 queueState();
                 return true;
@@ -678,12 +726,12 @@ public final class PhoneMicService extends Service {
                 publish(Phase.PAUSED, R.string.mic_resume_failed, null);
                 return false;
             }
-            startAudio(input, sampleRate);
+            startAudio(input, recovering);
             return true;
         }
 
         private void queueState() {
-            pendingState = microphone == null ? PAUSED : LIVE;
+            if (pendingState != RESET || !wantsAudio) pendingState = wantsAudio ? LIVE : PAUSED;
             pump();
         }
 
@@ -697,37 +745,53 @@ public final class PhoneMicService extends Service {
             }
         }
 
-        private int selectedRate(String value) {
-            switch (value) {
-                case "RATE:16000": return 16000;
-                case "RATE:12000": return 12000;
-                case "RATE:8000": return 8000;
-                case "RATE:6000": return 6000;
-                case "RATE:4000": return 4000;
-                default: return 0;
-            }
-        }
-
-        private void probe(int attempt, int step) {
+        private void probe(int attempt, int size) {
             if (session != this || generation != attempt || client == null || payload != 0) return;
-            if (step >= PROBE_SIZES.length) {
-                finishClient();
-                publish(Phase.WAITING, R.string.audio_channel_unconfirmed, code);
+            if (sending) {
+                main.postDelayed(() -> probe(attempt, size), 40);
                 return;
             }
-            int size = PROBE_SIZES[step];
-            if (!sending && send(Arrays.copyOf(PROBE, size))) {
+            if (send(Arrays.copyOf(PROBE, size))) {
                 testedPayload = Math.max(testedPayload, size);
             }
-            main.postDelayed(() -> probe(attempt, step + 1), 1300);
+            for (int next : PROBE_SIZES) {
+                if (next < size) {
+                    main.postDelayed(() -> probe(attempt, next), 150);
+                    return;
+                }
+            }
+            main.postDelayed(() -> {
+                if (testedPayload == 0) probe(attempt, size);
+            }, 150);
+        }
+
+        private void checkContact(int attempt) {
+            main.postDelayed(() -> {
+                if (session != this || generation != attempt || client == null) return;
+                if (SystemClock.elapsedRealtime() - lastContact < 45_000) {
+                    checkContact(attempt);
+                } else {
+                    BluetoothDevice stale = client;
+                    finishClient();
+                    server.cancelConnection(stale);
+                }
+            }, 10_000);
         }
 
         private AudioRecord openMic() {
-            int minimum = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            for (int rate : new int[]{BleCodec.CAPTURE_RATE, 44_100, 16_000}) {
+                AudioRecord input = openMic(rate);
+                if (input != null) return input;
+            }
+            return null;
+        }
+
+        private AudioRecord openMic(int rate) {
+            int minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (minimum <= 0) return null;
             AudioRecord input = null;
             try {
-                input = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,
+                input = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum, 2560));
                 AudioManager manager = getSystemService(AudioManager.class);
                 if (manager != null) {
@@ -746,47 +810,55 @@ public final class PhoneMicService extends Service {
             return null;
         }
 
-        private void startAudio(AudioRecord input, int rate) {
+        private boolean beginCapture(MediaSettings settings, boolean paused) {
+            AudioRecord input = paused ? null : openMic();
+            if (!paused && input == null) return false;
+            PowerManager power = getSystemService(PowerManager.class);
+            if (power != null && wakeLock == null) {
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneMic:session");
+                wakeLock.acquire();
+            }
+            applySettings(settings);
+            if (paused) {
+                audioConfigured = true;
+                pauseCapture();
+            } else {
+                startAudio(input, false);
+            }
+            return true;
+        }
+
+        private void startAudio(AudioRecord input, boolean recovering) {
             testRemaining = 0;
             testPacket = null;
+            audioRate = Math.min(audioRate, input.getSampleRate());
             microphone = input;
-            sampleRate = rate;
+            audioConfigured = true;
+            wantsAudio = true;
             submittedPackets = 0;
             if (direct.supportsParallel()) directNotice = new byte[]{'P', 'M', 'D', 'C'};
             publish(Phase.LIVE, R.string.live_hint, null);
-            queueState();
-            int blockSize = 2 * (payload - PROBE.length);
-            new Thread(() -> capture(input, blockSize, rate), "PhoneMic BLE capture").start();
+            pendingState = recovering ? RESET : LIVE;
+            pump();
+            int maximum = payload;
+            new Thread(() -> capture(input, maximum), "PhoneMic BLE capture").start();
         }
 
-        private void capture(AudioRecord input, int blockSize, int rate) {
-            BleCodec codec = new BleCodec();
-            short[] raw = new short[320];
-            short[] pcm = new short[blockSize];
-            int buffered = 0;
-            int phase = 0;
-            int sum = 0;
-            int group = 0;
+        private void capture(AudioRecord input, int maximum) {
+            BleCodec codec = new BleCodec(input.getSampleRate(), maximum, audioRate);
+            short[] raw = new short[input.getSampleRate() / 50];
             int peak = 0;
             long lastReport = SystemClock.elapsedRealtime();
             try {
                 while (microphone == input) {
                     int count = input.read(raw, 0, raw.length, AudioRecord.READ_BLOCKING);
                     if (count <= 0) break;
+                    int requested = audioRate;
                     for (int i = 0; i < count; i++) {
-                        sum += raw[i];
-                        group++;
-                        phase += rate;
-                        if (phase < RATE) continue;
-                        phase -= RATE;
-                        short sample = (short) (sum / group);
-                        sum = 0;
-                        group = 0;
-                        pcm[buffered++] = sample;
+                        short sample = raw[i];
                         peak = Math.max(peak, Math.abs((int) sample));
-                        if (buffered != blockSize) continue;
-                        byte[] packet = codec.encode(pcm, 0, blockSize);
-                        buffered = 0;
+                        byte[] packet = codec.push(sample, requested);
+                        if (packet == null) continue;
                         main.post(() -> {
                             if (microphone != input) return;
                             if (packets.size() == 4) packets.removeFirst();
@@ -797,20 +869,29 @@ public final class PhoneMicService extends Service {
                     long now = SystemClock.elapsedRealtime();
                     if (now - lastReport >= 1000) {
                         int level = peak;
-                        main.post(() -> updateCaptureStatus(input, level, rate));
+                        main.post(() -> updateCaptureStatus(input, level));
                         peak = 0;
                         lastReport = now;
                     }
                 }
             } finally {
                 main.post(() -> {
-                    if (microphone == input) pauseCapture();
+                    boolean recover = microphone == input && wantsAudio;
+                    if (recover) stopCapture();
                     input.release();
+                    if (recover) {
+                        int attempt = generation;
+                        main.postDelayed(() -> {
+                            if (session == this && generation == attempt && wantsAudio && microphone == null) {
+                                resumeCapture(true);
+                            }
+                        }, 300);
+                    }
                 });
             }
         }
 
-        private void updateCaptureStatus(AudioRecord input, int peak, int rate) {
+        private void updateCaptureStatus(AudioRecord input, int peak) {
             if (input != microphone) return;
             if (Build.VERSION.SDK_INT >= 29) {
                 AudioRecordingConfiguration configuration = input.getActiveRecordingConfiguration();
@@ -839,9 +920,8 @@ public final class PhoneMicService extends Service {
                 else main.postDelayed(this::pump, 35);
                 return;
             }
-            if (testRemaining > 0) {
-                if (send(testPacket)) testRemaining--;
-                else main.postDelayed(this::pump, 35);
+            if (!audioConfigured && testRemaining > 0) {
+                sendTestPacket();
                 return;
             }
             if (directNotice != null) {
@@ -849,13 +929,21 @@ public final class PhoneMicService extends Service {
                 else main.postDelayed(this::pump, 35);
                 return;
             }
-            byte[] packet = microphone == null ? null : packets.pollFirst();
+            byte[] packet = microphone == null ? null : packets.peekFirst();
             if (packet != null) {
                 sendingAudio = send(packet);
-                if (!sendingAudio) main.postDelayed(this::pump, 10);
+                if (sendingAudio) packets.removeFirst();
+                else main.postDelayed(this::pump, 10);
+            } else if (microphone != null && testRemaining > 0) {
+                sendTestPacket();
             } else {
                 videoFragment();
             }
+        }
+
+        private void sendTestPacket() {
+            if (send(testPacket)) testRemaining--;
+            else main.postDelayed(this::pump, 35);
         }
 
         private void videoFragment() {
@@ -912,16 +1000,18 @@ public final class PhoneMicService extends Service {
                     return;
                 }
                 sendingAudio = false;
-                if (result == BluetoothGatt.GATT_SUCCESS) {
-                    submittedPackets++;
-                    pump();
-                }
-                else finishClient();
+                if (result == BluetoothGatt.GATT_SUCCESS) submittedPackets++;
+                pump();
             });
         }
 
         private void finishClient() {
+            wantsAudio = false;
             stopCapture();
+            if (wakeLock != null) {
+                if (wakeLock.isHeld()) wakeLock.release();
+                wakeLock = null;
+            }
             closeLan();
             closeDirect();
             cameraRunning = false;
@@ -937,9 +1027,7 @@ public final class PhoneMicService extends Service {
             sendingAudio = false;
             generation++;
             payload = 0;
-            testRemaining = 0;
-            testPacket = null;
-            sampleRate = 0;
+            audioConfigured = false;
             pendingState = null;
             if (session == this) showCode();
         }
@@ -948,6 +1036,8 @@ public final class PhoneMicService extends Service {
             AudioRecord input = microphone;
             microphone = null;
             packets.clear();
+            testRemaining = 0;
+            testPacket = null;
             if (input != null) {
                 try { input.stop(); } catch (IllegalStateException ignored) {}
             }
@@ -961,6 +1051,60 @@ public final class PhoneMicService extends Service {
             finishClient();
             advertiser.stopAdvertising(advertising);
             if (server != null) server.close();
+        }
+    }
+
+    private static final class Startup {
+        final int payload;
+        final int rate;
+        final boolean paused;
+
+        Startup(int payload, int rate, boolean paused) {
+            this.payload = payload;
+            this.rate = rate;
+            this.paused = paused;
+        }
+
+        static Startup parse(String command, int maximum) {
+            if (!command.startsWith("START:") || command.length() > 17) return null;
+            String[] fields = command.substring(6).split(":", -1);
+            if (fields.length != 3 || !("L".equals(fields[2]) || "P".equals(fields[2]))) return null;
+            try {
+                int payload = Integer.parseInt(fields[0]);
+                int rate = Integer.parseInt(fields[1]);
+                if (payload < 20 || payload > maximum || rate < BleCodec.MIN_RATE || rate > BleCodec.CAPTURE_RATE) return null;
+                return new Startup(payload, rate, "P".equals(fields[2]));
+            } catch (NumberFormatException invalid) {
+                return null;
+            }
+        }
+    }
+
+    private static final class MediaSettings {
+        final int rate;
+        final int liveVideo;
+        final int pausedVideo;
+
+        MediaSettings(int rate, int liveVideo, int pausedVideo) {
+            this.rate = rate;
+            this.liveVideo = liveVideo;
+            this.pausedVideo = pausedVideo;
+        }
+
+        static MediaSettings parse(String command) {
+            if (!command.startsWith("FMT:") || command.length() > 19) return null;
+            String[] fields = command.substring(4).split(":", -1);
+            if (fields.length != 3) return null;
+            try {
+                int rate = Integer.parseInt(fields[0]);
+                int live = Integer.parseInt(fields[1]);
+                int paused = Integer.parseInt(fields[2]);
+                if (rate < BleCodec.MIN_RATE || rate > BleCodec.CAPTURE_RATE
+                        || live < 0 || paused < live || paused > 8000) return null;
+                return new MediaSettings(rate, live, paused);
+            } catch (NumberFormatException invalid) {
+                return null;
+            }
         }
     }
 

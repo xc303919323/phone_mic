@@ -27,7 +27,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.function.IntSupplier;
-import java.util.zip.Deflater;
 
 final class CameraFeed implements AutoCloseable {
     interface Observer {
@@ -39,8 +38,13 @@ final class CameraFeed implements AutoCloseable {
     static final int FRONT = 1;
     static final int REAR = 2;
     static final int WIFI = -1;
+    static final int MAX_BLE_FRAME_BYTES = 32 * 1024;
     private static final int WIDTH = 1280;
     private static final int HEIGHT = 720;
+    private static final int BLE_WIDTH = 640;
+    private static final int BLE_HEIGHT = 360;
+    private static final int[] WIFI_JPEG_QUALITIES = {80, 65};
+    private static final int[] BLE_JPEG_QUALITIES = {55, 35, 22, 12};
 
     private final CameraManager manager;
     private final Display display;
@@ -49,7 +53,6 @@ final class CameraFeed implements AutoCloseable {
     private final HandlerThread thread = new HandlerThread("PhoneMic camera");
     private final Handler handler;
     private final ByteArrayOutputStream encoded = new ByteArrayOutputStream(12 * 1024);
-    private final Deflater compressor = new Deflater(Deflater.BEST_SPEED);
     private final byte[] nv21 = new byte[WIDTH * HEIGHT * 3 / 2];
 
     private volatile boolean closed;
@@ -211,78 +214,37 @@ final class CameraFeed implements AutoCloseable {
             boolean wifi = available == WIFI;
             if (available == 0) return;
             long now = SystemClock.elapsedRealtime();
-            int interval = wifi ? 41 : 160;
+            int interval = wifi ? 41 : 500;
             if (available != lastBandwidth || now - nextFrame > interval) nextFrame = now;
             if (now < nextFrame) return;
             nextFrame += interval;
             lastBandwidth = available;
             int turns = ((sensorAngle / 90) + display.getRotation() * (front ? 1 : -1) + 4) % 4;
-            if (wifi) {
-                observer.frame(this, wifiFrame(image, turns), true);
-            } else {
-                int width = available >= 3400 ? 128 : available >= 1700 ? 96
-                        : available >= 700 ? 64 : available >= 350 ? 48 : 32;
-                observer.frame(this, radioFrame(image, turns, width, width * 9 / 16), false);
-            }
+            int limit = wifi ? LanPreview.MAX_FRAME_BYTES : Math.min(MAX_BLE_FRAME_BYTES, available * 6);
+            byte[] picture = jpegFrame(image, turns, wifi, limit);
+            if (picture != null) observer.frame(this, picture, wifi);
         } catch (RuntimeException error) {
             if (!closed) fail(R.string.camera_frame_failed);
         }
     }
 
-    private byte[] wifiFrame(Image image, int turns) {
-        Image.Plane[] planes = image.getPlanes();
-        new Crop(image.getCropRect(), turns, WIDTH, HEIGHT).sample(planes[0], nv21, 0, 1);
-        Crop chroma = new Crop(half(image.getCropRect()), turns, WIDTH / 2, HEIGHT / 2);
-        chroma.sample(planes[2], nv21, WIDTH * HEIGHT, 2);
-        chroma.sample(planes[1], nv21, WIDTH * HEIGHT + 1, 2);
-        encoded.reset();
-        YuvImage landscape = new YuvImage(nv21, ImageFormat.NV21, WIDTH, HEIGHT, null);
-        Rect frame = new Rect(0, 0, WIDTH, HEIGHT);
-        landscape.compressToJpeg(frame, 80, encoded);
-        if (encoded.size() > LanPreview.MAX_FRAME_BYTES) {
-            encoded.reset();
-            landscape.compressToJpeg(frame, 65, encoded);
-        }
-        return encoded.toByteArray();
-    }
-
-    private byte[] radioFrame(Image image, int turns, int width, int height) {
-        byte[] samples = new byte[width * height];
+    private byte[] jpegFrame(Image image, int turns, boolean wifi, int limit) {
+        int width = wifi ? WIDTH : BLE_WIDTH;
+        int height = wifi ? HEIGHT : BLE_HEIGHT;
         Image.Plane[] planes = image.getPlanes();
         Rect crop = image.getCropRect();
-        new Crop(crop, turns, width, height).sample(planes[0], samples, 0, 1);
-        int chromaWidth = width / 4;
-        int chromaHeight = (height + 3) / 4;
-        byte[] chroma = new byte[chromaWidth * chromaHeight * 2];
-        Crop sampledChroma = new Crop(half(crop), turns, chromaWidth, chromaHeight);
-        sampledChroma.sample(planes[1], chroma, 0, 2);
-        sampledChroma.sample(planes[2], chroma, 1, 2);
-        int lumaLength = samples.length / 2;
-        byte[] packed = new byte[lumaLength + chroma.length / 2];
-        for (int index = 0; index < lumaLength; index++) {
-            packed[index] = (byte) ((samples[index * 2] & 0xf0) | ((samples[index * 2 + 1] & 0xff) >>> 4));
+        new Crop(crop, turns, width, height).sample(planes[0], nv21, 0, 1);
+        Crop chroma = new Crop(half(crop), turns, width / 2, height / 2);
+        chroma.sample(planes[2], nv21, width * height, 2);
+        chroma.sample(planes[1], nv21, width * height + 1, 2);
+        YuvImage landscape = new YuvImage(nv21, ImageFormat.NV21, width, height, null);
+        Rect frame = new Rect(0, 0, width, height);
+        for (int quality : wifi ? WIFI_JPEG_QUALITIES : BLE_JPEG_QUALITIES) {
+            encoded.reset();
+            if (!landscape.compressToJpeg(frame, quality, encoded)) return null;
+            if (encoded.size() <= limit) return encoded.toByteArray();
         }
-        for (int index = 0; index < chroma.length / 2; index++) {
-            int u = Math.min(15, ((chroma[index * 2] & 0xff) + 8) / 16);
-            int v = Math.min(15, ((chroma[index * 2 + 1] & 0xff) + 8) / 16);
-            packed[lumaLength + index] = (byte) ((u << 4) | v);
-        }
-        encoded.reset();
-        encoded.write('P');
-        encoded.write('M');
-        encoded.write('B');
-        encoded.write('2');
-        encoded.write(width);
-        encoded.write(height);
-        compressor.reset();
-        compressor.setInput(packed);
-        compressor.finish();
-        byte[] chunk = new byte[512];
-        while (!compressor.finished()) {
-            int count = compressor.deflate(chunk);
-            encoded.write(chunk, 0, count);
-        }
-        return encoded.toByteArray();
+        return null;
     }
 
     private static Rect half(Rect rect) {
@@ -356,7 +318,6 @@ final class CameraFeed implements AutoCloseable {
     }
 
     private void finish() {
-        compressor.end();
         thread.quitSafely();
     }
 

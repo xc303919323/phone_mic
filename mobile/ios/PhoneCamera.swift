@@ -4,7 +4,6 @@ import CryptoKit
 import Foundation
 import ImageIO
 import Network
-import zlib
 
 enum VideoRoute: Equatable {
     case waiting
@@ -13,6 +12,8 @@ enum VideoRoute: Equatable {
 }
 
 final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    static let maxBluetoothFrameBytes = 32 * 1024
+
     private let queue = DispatchQueue(label: "PhoneMic.camera")
     private let encoder = CIContext()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -113,7 +114,7 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
                        from connection: AVCaptureConnection) {
         let now = ProcessInfo.processInfo.systemUptime
         let route = self.route
-        let interval = route == .wifi ? 1.0 / 24.0 : 0.16
+        let interval = route == .wifi ? 1.0 / 24.0 : 0.5
         guard !stopped, output === self.output, route != .waiting, now >= nextFrame,
               let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
         nextFrame = now - nextFrame > interval ? now + interval : nextFrame + interval
@@ -122,17 +123,12 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         switch route {
         case .waiting: return
         case .wifi:
-            let landscape = resize(image, width: 1280, height: 720)
-            let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            let sharp = encoder.jpegRepresentation(of: landscape, colorSpace: colorSpace, options: [quality: 0.80])
-            if let sharp = sharp, sharp.count <= 512 * 1024 {
-                picture = sharp
-            } else {
-                picture = encoder.jpegRepresentation(of: landscape, colorSpace: colorSpace, options: [quality: 0.65])
-            }
+            picture = jpeg(resize(image, width: 1280, height: 720),
+                           qualities: [0.80, 0.65], limit: LanVideoClient.maxFrameBytes)
         case .bluetooth(let budget):
-            let width = budget >= 3400 ? 128 : budget >= 1700 ? 96 : budget >= 700 ? 64 : budget >= 350 ? 48 : 32
-            picture = radio(image, width: width, height: width * 9 / 16)
+            let limit = min(Self.maxBluetoothFrameBytes, budget * 6)
+            picture = jpeg(resize(image, width: 640, height: 360),
+                           qualities: [0.55, 0.35, 0.22, 0.12], limit: limit)
         }
         if let picture = picture {
             DispatchQueue.main.async { self.deliver(picture, route) }
@@ -150,46 +146,21 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
             .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
     }
 
-    private func radio(_ image: CIImage, width: Int, height: Int) -> Data? {
-        let landscape = resize(image, width: CGFloat(width), height: CGFloat(height))
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        rgba.withUnsafeMutableBytes { bytes in
-            if let address = bytes.baseAddress {
-                encoder.render(landscape, toBitmap: address, rowBytes: width * 4, bounds: landscape.extent,
-                               format: .RGBA8, colorSpace: colorSpace)
+    private func jpeg(_ image: CIImage, qualities: [Double], limit: Int) -> Data? {
+        let option = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        for quality in qualities {
+            if let picture = encoder.jpegRepresentation(of: image, colorSpace: colorSpace, options: [option: quality]),
+               picture.count <= limit {
+                return picture
             }
         }
-        var packed = [UInt8]()
-        packed.reserveCapacity(width * height / 2 + width / 4 * ((height + 3) / 4))
-        for offset in stride(from: 0, to: rgba.count, by: 8) {
-            let a = Self.luma(rgba, offset)
-            let b = Self.luma(rgba, offset + 4)
-            packed.append((a & 0xf0) | (b >> 4))
-        }
-        for y in stride(from: 0, to: height, by: 4) {
-            for x in stride(from: 0, to: width, by: 4) {
-                let offset = (min(y + 2, height - 1) * width + x + 2) * 4
-                let r = Int(rgba[offset]), g = Int(rgba[offset + 1]), b = Int(rgba[offset + 2])
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128
-                packed.append(UInt8((min(15, (u + 8) / 16) << 4) | min(15, (v + 8) / 16)))
-            }
-        }
-        var length = compressBound(uLong(packed.count))
-        var compressed = [UInt8](repeating: 0, count: Int(length))
-        guard compress2(&compressed, &length, packed, uLong(packed.count), Z_BEST_SPEED) == Z_OK else {
-            return nil
-        }
-        return Data("PMB2".utf8) + Data([UInt8(width), UInt8(height)]) + Data(compressed.prefix(Int(length)))
+        return nil
     }
-    private static func luma(_ rgba: [UInt8], _ offset: Int) -> UInt8 {
-        let r = Int(rgba[offset]), g = Int(rgba[offset + 1]), b = Int(rgba[offset + 2])
-        return UInt8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16)
-    }
-
 }
 
 final class LanVideoClient {
+    static let maxFrameBytes = 512 * 1024
+
     private let queue = DispatchQueue(label: "PhoneMic.video")
     private let secret: SymmetricKey
     private let addresses: [(String, UInt16)]
@@ -214,7 +185,7 @@ final class LanVideoClient {
     }
 
     func frame(_ jpeg: Data) {
-        guard jpeg.count <= 512 * 1024 else { return }
+        guard jpeg.count <= Self.maxFrameBytes else { return }
         queue.async {
             guard self.ready, let socket = self.connection else { return }
             self.next = Data([1]) + jpeg

@@ -125,21 +125,61 @@ struct PhoneMicApp: App {
     }
 }
 
+private struct Startup {
+    let payload: Int
+    let rate: Int
+    let paused: Bool
+
+    init?(_ value: String, maximum: Int) {
+        guard value.hasPrefix("START:"), value.utf8.count <= 17, maximum >= 20 else { return nil }
+        let fields = value.dropFirst(6).split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 3, let payload = Int(fields[0]), (20...maximum).contains(payload),
+              let rate = Int(fields[1]), (BleCodec.minRate...BleCodec.captureRate).contains(rate),
+              fields[2] == "L" || fields[2] == "P" else { return nil }
+        self.payload = payload
+        self.rate = rate
+        paused = fields[2] == "P"
+    }
+}
+
+private struct MediaSettings {
+    let rate: Int
+    let liveVideo: Int
+    let pausedVideo: Int
+
+    init?(_ value: String) {
+        guard value.hasPrefix("FMT:"), value.utf8.count <= 19 else { return nil }
+        let fields = value.dropFirst(4).split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 3, let rate = Int(fields[0]), (BleCodec.minRate...BleCodec.captureRate).contains(rate),
+              let live = Int(fields[1]), let paused = Int(fields[2]),
+              0 <= live, live <= paused, paused <= 8000 else { return nil }
+        self.rate = rate
+        liveVideo = live
+        pausedVideo = paused
+    }
+}
+
 final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     private let serviceID = CBUUID(string: "a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45e")
     private let audioID = CBUUID(string: "a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb45f")
     private let controlID = CBUUID(string: "a0cfd51b-7dd3-4d6d-8b96-bd2dad3cb460")
-    private let probeHeader: [UInt8] = [0x50, 0x4d, 0x33, 0x21, 0xff]
-    private let testHeader: [UInt8] = [0x50, 0x4d, 0x33, 0x3f, 0xff]
+    private let probeHeader: [UInt8] = [0x50, 0x4d, 0x35, 0x21, 0xff, 1]
+    private let testHeader: [UInt8] = [0x50, 0x4d, 0x35, 0x3f, 0xff]
     private var bluetooth: CBPeripheralManager?
     private var audio: CBMutableCharacteristic?
     private var subscriberIDs = Set<UUID>()
     private var client: CBCentral?
     private var probeAttempt: UUID?
+    private var lease: UUID?
+    private var lastContact = 0.0
+    private var audioInterrupted = false
     private var payload = 0
-    private var sampleRate: Double = 0
     private var capture: MicCapture?
+    private var audioRate = 0
+    private var captureState: Data?
     private var pending = [Data]()
+    private var testPacket = Data()
+    private var testRemaining = 0
     private var password = ""
     private var rejected = 0
     private var waitingForBluetooth = false
@@ -170,6 +210,28 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
     @Published private(set) var frontCamera = true
     @Published private(set) var cameraStatus = "在电脑端查看手机画面。"
 
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(audioInterruption(_:)),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc private func audioInterruption(_ notice: Notification) {
+        let value = (notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+        guard let type = value.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.audioInterrupted = type == .began
+            if type == .began {
+                self.capture?.stop(deactivate: false)
+                self.capture = nil
+                self.pending.removeAll(keepingCapacity: true)
+            } else {
+                self.recoverCapture()
+            }
+        }
+    }
+
     func requestStart() {
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
             DispatchQueue.main.async {
@@ -194,7 +256,6 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         if peripheral.state == .poweredOn && waitingForBluetooth {
             waitingForBluetooth = false
             active = true
-            UIApplication.shared.isIdleTimerDisabled = true
             rejected = 0
             password = String(format: "%06d", Int.random(in: 0...999999))
             let characteristic = CBMutableCharacteristic(type: audioID,
@@ -252,23 +313,39 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             return
         }
         let value = String(decoding: bytes, as: UTF8.self)
-        if value == "STOP", client?.identifier == request.central.identifier {
+        let fromClient = client?.identifier == request.central.identifier
+        if fromClient { lastContact = ProcessInfo.processInfo.systemUptime }
+        let settings = fromClient ? MediaSettings(value) : nil
+        if value == "STOP", fromClient {
             peripheral.respond(to: request, withResult: .success)
             finishClient()
-        } else if connected, client?.identifier == request.central.identifier,
+        } else if connected, fromClient,
                   ["PAUSE", "RESUME", "PING"].contains(value) {
             let success = value == "PING" || setPaused(value == "PAUSE")
-            if value == "PING" { sendCaptureState() }
+            if value == "PING" {
+                recoverCapture()
+                if captureState == nil { sendCaptureState() }
+            }
             peripheral.respond(to: request, withResult: success ? .success : .unlikelyError)
-        } else if connected, client?.identifier == request.central.identifier, value.hasPrefix("V") {
+        } else if connected, let settings = settings {
+            applySettings(settings)
+            peripheral.respond(to: request, withResult: .success)
+        } else if connected, fromClient, value == "MEASURE", capture != nil, testRemaining == 0 {
+            testPacket = Data(testHeader) + Data(count: payload - testHeader.count)
+            testRemaining = 8
+            peripheral.respond(to: request, withResult: .success)
+            flush()
+        } else if connected, fromClient, value.hasPrefix("V") {
             peripheral.respond(to: request, withResult: videoCommand(bytes, value: value) ? .success : .unlikelyError)
-        } else if client == nil, subscriberIDs.contains(request.central.identifier), value == "PM3:" + password {
+        } else if (client == nil || fromClient), subscriberIDs.contains(request.central.identifier), value == "PM5:" + password {
             let maximum = min(512, request.central.maximumUpdateValueLength)
             guard maximum >= 20 else {
                 peripheral.respond(to: request, withResult: .invalidAttributeValueLength)
                 return
             }
+            if fromClient { finishClient() }
             client = request.central
+            lastContact = ProcessInfo.processInfo.systemUptime
             armCalibrationTimeout()
             var probe = Data(probeHeader)
             probe.append(Data(count: maximum - probeHeader.count))
@@ -276,7 +353,33 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             peripheral.respond(to: request, withResult: .success)
             flush()
             status = "已验证配对码，正在测量蓝牙音频包大小…"
-        } else if client?.identifier == request.central.identifier, probeAttempt != nil,
+        } else if fromClient, probeAttempt != nil, payload == 0,
+                  let startup = Startup(value, maximum: min(512, request.central.maximumUpdateValueLength)) {
+            do {
+                payload = startup.payload
+                audioRate = startup.rate
+                pending.removeAll(keepingCapacity: true)
+                if startup.paused {
+                    connected = true
+                    paused = true
+                    code = nil
+                    status = "麦克风已暂停，连接保持。"
+                    sendCaptureState()
+                } else {
+                    try startCapture(maximumValue: payload)
+                }
+                probeAttempt = nil
+                let token = UUID()
+                lease = token
+                checkContact(token)
+                peripheral.respond(to: request, withResult: .success)
+            } catch {
+                peripheral.respond(to: request, withResult: .unlikelyError)
+                NSLog("PhoneMic microphone: %@", error.localizedDescription)
+                finishClient()
+                status = "无法启动麦克风。"
+            }
+        } else if fromClient, probeAttempt != nil,
                   payload == 0, value.hasPrefix("TEST:"), let size = Int(value.dropFirst(5)),
                   (20...min(512, request.central.maximumUpdateValueLength)).contains(size) {
             payload = size
@@ -287,13 +390,11 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             peripheral.respond(to: request, withResult: .success)
             flush()
             status = "正在测量蓝牙传输速度…"
-        } else if client?.identifier == request.central.identifier, probeAttempt != nil,
-                  payload > 0, value.hasPrefix("RATE:"), let rate = Int(value.dropFirst(5)),
-                  [16000, 12000, 8000, 6000, 4000].contains(rate) {
+        } else if probeAttempt != nil, payload > 0, let settings = settings {
             do {
                 pending.removeAll(keepingCapacity: true)
-                sampleRate = Double(rate)
-                try startCapture(maximumValue: payload, sampleRate: sampleRate)
+                applySettings(settings)
+                try startCapture(maximumValue: payload)
                 probeAttempt = nil
                 peripheral.respond(to: request, withResult: .success)
             } catch {
@@ -319,12 +420,28 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         }
     }
 
-    private func startCapture(maximumValue: Int, sampleRate: Double) throws {
+    private func checkContact(_ token: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, self.lease == token else { return }
+            if ProcessInfo.processInfo.systemUptime - self.lastContact < 45 {
+                self.checkContact(token)
+            } else {
+                self.finishClient()
+            }
+        }
+    }
+
+    private func recoverCapture() {
+        guard connected, !paused, !audioInterrupted, capture == nil else { return }
+        try? startCapture(maximumValue: payload, recovering: true)
+    }
+
+    private func startCapture(maximumValue: Int, recovering: Bool = false) throws {
         let generation = UUID()
-        let created = try MicCapture(maximumValue: maximumValue, sampleRate: sampleRate, generation: generation) { [weak self] packet in
+        let created = try MicCapture(maximumValue: maximumValue, rate: audioRate, generation: generation) { [weak self] packet in
             DispatchQueue.main.async {
                 guard let self = self, self.capture?.generation == generation else { return }
-                if self.pending.count == 4 { self.pending.removeFirst() }
+                if self.pending.count >= 4 { self.pending.removeFirst() }
                 self.pending.append(packet)
                 self.flush()
             }
@@ -334,7 +451,21 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         paused = false
         code = nil
         status = "已连接，正在向电脑发送麦克风音频。"
-        sendCaptureState()
+        if recovering {
+            captureState = Data("PM5RESET".utf8)
+            flush()
+        } else {
+            sendCaptureState()
+        }
+        updateVideoRoute()
+    }
+
+    private func applySettings(_ settings: MediaSettings) {
+        audioRate = settings.rate
+        capture?.selectRate(settings.rate)
+        liveBudget = settings.liveVideo
+        pausedBudget = settings.pausedVideo
+        if videoBudget == 0 { videoPicture = nil }
         updateVideoRoute()
     }
 
@@ -346,6 +477,7 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             return true
         }
         pending.removeAll(keepingCapacity: true)
+        testRemaining = 0
         if requested {
             capture?.stop()
             capture = nil
@@ -356,7 +488,7 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             return true
         }
         do {
-            try startCapture(maximumValue: payload, sampleRate: sampleRate)
+            try startCapture(maximumValue: payload)
             return true
         } catch {
             status = "无法恢复麦克风。请检查系统麦克风权限。"
@@ -365,7 +497,7 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
     }
 
     private func sendCaptureState() {
-        pending.insert(Data((paused ? "PM3PAUSE" : "PM3LIVE").utf8), at: 0)
+        captureState = Data((paused ? "PM5PAUSE" : "PM5LIVE").utf8)
         flush()
     }
 
@@ -373,6 +505,10 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
 
     private func flush() {
         guard let bluetooth = bluetooth, let audio = audio, let client = client else { return }
+        if let marker = captureState {
+            guard bluetooth.updateValue(marker, for: audio, onSubscribedCentrals: [client]) else { return }
+            captureState = nil
+        }
         if let marker = videoState {
             guard bluetooth.updateValue(marker, for: audio, onSubscribedCentrals: [client]) else { return }
             videoState = nil
@@ -380,6 +516,12 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         while let packet = pending.first {
             guard bluetooth.updateValue(packet, for: audio, onSubscribedCentrals: [client]) else { return }
             pending.removeFirst()
+        }
+        if testRemaining > 0 {
+            if bluetooth.updateValue(testPacket, for: audio, onSubscribedCentrals: [client]) {
+                testRemaining -= 1
+            }
+            return
         }
         sendVideoFragment(bluetooth, audio: audio, client: client)
     }
@@ -533,15 +675,6 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
             }
             return true
         }
-        if value.hasPrefix("VCAP:") {
-            let parts = value.dropFirst(5).split(separator: ":")
-            guard parts.count == 2, let live = Int(parts[0]), let paused = Int(parts[1]),
-                  0 <= live, live <= paused, paused <= 8000 else { return false }
-            liveBudget = live
-            pausedBudget = paused
-            updateVideoRoute()
-            return true
-        }
         switch value {
         case "VLENS:F": return selectCamera(front: true)
         case "VLENS:R": return selectCamera(front: false)
@@ -558,7 +691,7 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
 
     private func sendVideoFragment(_ bluetooth: CBPeripheralManager, audio: CBMutableCharacteristic,
                                    client: CBCentral) {
-        guard let picture = videoPicture, !picture.isEmpty, picture.count <= 16384,
+        guard let picture = videoPicture, !picture.isEmpty, picture.count <= PhoneCamera.maxBluetoothFrameBytes,
               videoBudget > 0, payload > 11 else { return }
         let remaining = nextFragment - ProcessInfo.processInfo.systemUptime
         if remaining > 0 {
@@ -608,10 +741,12 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
         prefersBluetooth = false
         videoState = nil
         probeAttempt = nil
+        lease = nil
         payload = 0
-        sampleRate = 0
         connected = false
         paused = false
+        captureState = nil
+        testRemaining = 0
         pending.removeAll(keepingCapacity: true)
         showCode()
     }
@@ -619,7 +754,6 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
     func stop(_ message: String = "广播已停止。") {
         waitingForBluetooth = false
         active = false
-        UIApplication.shared.isIdleTimerDisabled = false
         finishClient()
         bluetooth?.stopAdvertising()
         bluetooth?.removeAllServices()
@@ -634,10 +768,14 @@ final class PhonePeripheral: NSObject, ObservableObject, CBPeripheralManagerDele
 private final class MicCapture {
     let generation: UUID
     private let engine = AVAudioEngine()
+    private let rateLock = NSLock()
+    private var rate: Int
     private var tapInstalled = false
 
-    init(maximumValue: Int, sampleRate: Double, generation: UUID, send: @escaping (Data) -> Void) throws {
+    init(maximumValue: Int, rate: Int, generation: UUID, send: @escaping (Data) -> Void) throws {
         self.generation = generation
+        self.rate = rate
+        let sampleRate = Double(BleCodec.captureRate)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers])
         try session.setActive(true)
@@ -650,10 +788,9 @@ private final class MicCapture {
                   let converter = AVAudioConverter(from: nativeFormat, to: output) else {
                 throw NSError(domain: "PhoneMic", code: 1, userInfo: [NSLocalizedDescriptionKey: "麦克风格式不受支持"])
             }
-            var encoder = BleCodec()
-            let maximumSamples = 2 * (maximumValue - 5)
-            var samples = [Int16]()
-            input.installTap(onBus: 0, bufferSize: 1024, format: nativeFormat) { buffer, _ in
+            var encoder = BleCodec(maximum: maximumValue, rate: rate)
+            input.installTap(onBus: 0, bufferSize: 1024, format: nativeFormat) { [weak self] buffer, _ in
+                guard let self = self else { return }
                 let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * sampleRate / nativeFormat.sampleRate)) + 16
                 guard let pcm = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return }
                 var consumed = false
@@ -667,12 +804,10 @@ private final class MicCapture {
                     return buffer
                 }
                 guard result != .error, pcm.frameLength > 0, let channel = pcm.int16ChannelData?.pointee else { return }
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(pcm.frameLength)))
-                let usable = samples.count / maximumSamples * maximumSamples
-                for offset in stride(from: 0, to: usable, by: maximumSamples) {
-                    send(encoder.encode(samples[offset..<(offset + maximumSamples)]))
+                let rate = self.selectedRate()
+                for sample in UnsafeBufferPointer(start: channel, count: Int(pcm.frameLength)) {
+                    if let packet = encoder.push(sample, rate: rate) { send(packet) }
                 }
-                samples.removeFirst(usable)
             }
             tapInstalled = true
             try engine.start()
@@ -682,12 +817,24 @@ private final class MicCapture {
         }
     }
 
-    func stop() {
+    func selectRate(_ rate: Int) {
+        rateLock.lock()
+        self.rate = rate
+        rateLock.unlock()
+    }
+
+    private func selectedRate() -> Int {
+        rateLock.lock()
+        defer { rateLock.unlock() }
+        return rate
+    }
+
+    func stop(deactivate: Bool = true) {
         engine.stop()
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        try? AVAudioSession.sharedInstance().setActive(false)
+        if deactivate { try? AVAudioSession.sharedInstance().setActive(false) }
     }
 }

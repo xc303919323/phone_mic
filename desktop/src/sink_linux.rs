@@ -87,7 +87,6 @@ fn write_audio(
     ready: mpsc::SyncSender<Result<()>>,
     rate: u32,
 ) {
-    let preroll = (rate * 8 / 100) as usize;
     let spec = Spec {
         format: Format::S16le,
         channels: 1,
@@ -122,10 +121,10 @@ fn write_audio(
     };
 
     let mut playing = false;
-    let mut bytes = [0u8; 320];
+    let mut bytes = vec![0u8; (rate / 100 * 2) as usize];
     while !stopped.load(Ordering::Relaxed) {
         // The server's playback clock paces each 10 ms block.
-        if !playing && samples.len() >= preroll {
+        if !playing && samples.frames.len() >= samples.preroll() {
             playing = true;
         }
         let mut frames = 0;
@@ -133,7 +132,7 @@ fn write_audio(
         for frame in bytes.chunks_exact_mut(2) {
             let mut value = 0;
             if playing {
-                if let Some(sample) = samples.pop() {
+                if let Some(sample) = samples.frames.pop() {
                     value = (sample * 32768.0) as i16;
                     frames += 1;
                     peak = peak.max(sample.abs());

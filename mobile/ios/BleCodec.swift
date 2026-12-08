@@ -1,6 +1,9 @@
 import Foundation
 
 struct BleCodec {
+    static let captureRate = 48_000
+    static let minRate = 50
+    private static let header = 8
     private static let steps = [
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55,
         60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337,
@@ -10,17 +13,53 @@ struct BleCodec {
         22385, 24623, 27086, 29794, 32767
     ]
     private static let indices = [-1, -1, -1, -1, 2, 4, 6, 8]
+    private let maximum: Int
+    private var rate: Int
+    private var frameSize: Int
+    private var samples = [Int16]()
+    private var phase = 0
+    private var sum = 0
+    private var count = 0
     private var index = 0
     private var sequence: UInt16 = 0
 
-    mutating func encode(_ samples: ArraySlice<Int16>) -> Data {
-        var predictor = Int(samples[samples.startIndex])
-        var bytes = [UInt8](repeating: 0, count: 5 + samples.count / 2)
-        bytes[0] = UInt8(truncatingIfNeeded: sequence)
-        bytes[1] = UInt8(sequence >> 8)
-        bytes[2] = UInt8(truncatingIfNeeded: predictor)
-        bytes[3] = UInt8(truncatingIfNeeded: predictor >> 8)
-        bytes[4] = UInt8(index)
+    init(maximum: Int, rate: Int) {
+        self.maximum = maximum
+        self.rate = rate
+        frameSize = min(maximum - Self.header, rate / 10) * 2
+        samples.reserveCapacity((maximum - Self.header) * 2)
+    }
+
+    mutating func push(_ sample: Int16, rate requested: Int) -> Data? {
+        sum += Int(sample)
+        count += 1
+        phase += rate
+        guard phase >= Self.captureRate else { return nil }
+        phase -= Self.captureRate
+        samples.append(Int16(sum / count))
+        sum = 0
+        count = 0
+        guard samples.count == frameSize else { return nil }
+        let packet = encode()
+        samples.removeAll(keepingCapacity: true)
+        if rate != requested {
+            rate = requested
+            frameSize = min(maximum - Self.header, rate / 10) * 2
+        }
+        return packet
+    }
+
+    private mutating func encode() -> Data {
+        var predictor = Int(samples[0])
+        var bytes = [UInt8](repeating: 0, count: Self.header + frameSize / 2)
+        bytes[0] = 0x41
+        bytes[1] = UInt8(truncatingIfNeeded: rate)
+        bytes[2] = UInt8(rate >> 8)
+        bytes[3] = UInt8(truncatingIfNeeded: sequence)
+        bytes[4] = UInt8(sequence >> 8)
+        bytes[5] = UInt8(truncatingIfNeeded: predictor)
+        bytes[6] = UInt8(truncatingIfNeeded: predictor >> 8)
+        bytes[7] = UInt8(index)
         sequence &+= 1
 
         for (i, sample) in samples.enumerated() {
@@ -45,7 +84,7 @@ struct BleCodec {
             }
             predictor = min(32767, max(-32768, predictor + ((code & 8) != 0 ? -delta : delta)))
             index = min(88, max(0, index + Self.indices[code & 7]))
-            bytes[5 + i / 2] |= UInt8(code << ((i & 1) * 4))
+            bytes[Self.header + i / 2] |= UInt8(code << ((i & 1) * 4))
         }
         return Data(bytes)
     }
